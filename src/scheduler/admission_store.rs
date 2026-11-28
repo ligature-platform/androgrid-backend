@@ -100,7 +100,10 @@ impl DurableAdmissionStore {
     /// When `allow_create` is false, returns an error if the database file does not already exist,
     /// preventing ordinary startup from silently creating an empty database when established state is expected.
     /// Traces to: [REQ-OP-001], [REQ-VER-001], Gate L-02
-    pub fn open_or_create<P: AsRef<Path>>(path: P, allow_create: bool) -> Result<Self, SchedulingError> {
+    pub fn open_or_create<P: AsRef<Path>>(
+        path: P,
+        allow_create: bool,
+    ) -> Result<Self, SchedulingError> {
         let db_path = path.as_ref().to_path_buf();
         if !allow_create && !db_path.exists() {
             return Err(SchedulingError::StorageError(format!(

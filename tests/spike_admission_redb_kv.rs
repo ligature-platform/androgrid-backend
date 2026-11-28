@@ -14,7 +14,8 @@ const ADMISSION_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("admi
 
 #[test]
 fn test_missing_established_database_rejected_on_ordinary_startup() {
-    let temp_dir = std::env::temp_dir().join(format!("androgrid-missing-db-{}", std::process::id()));
+    let temp_dir =
+        std::env::temp_dir().join(format!("androgrid-missing-db-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     let db_path = temp_dir.join("nonexistent_admission.redb");
 
@@ -50,14 +51,14 @@ fn test_explicit_initialization_flag_creates_admission_database() {
 
 #[test]
 fn test_durability_and_restart_recovery() {
-    let temp_dir = std::env::temp_dir().join(format!("androgrid-durability-{}", std::process::id()));
+    let temp_dir =
+        std::env::temp_dir().join(format!("androgrid-durability-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     let db_path = temp_dir.join("admissions.redb");
 
     // Phase 1: Open store and commit 100 worker admissions
     {
-        let store = DurableAdmissionStore::open_or_create(&db_path, true)
-            .expect("open redb store");
+        let store = DurableAdmissionStore::open_or_create(&db_path, true).expect("open redb store");
         for i in 0..100 {
             let node_id = format!("worker-node-{:04}", i);
             store
@@ -94,7 +95,10 @@ fn test_durability_and_restart_recovery() {
 
 #[test]
 fn test_hydration_validates_record_identity_and_rejects_corrupted_payload() {
-    let temp_dir = std::env::temp_dir().join(format!("androgrid-hydration-corrupt-{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!(
+        "androgrid-hydration-corrupt-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&temp_dir);
     let db_path = temp_dir.join("corrupt.redb");
 
@@ -119,7 +123,9 @@ fn test_hydration_validates_record_identity_and_rejects_corrupted_payload() {
             let mut table = write_txn.open_table(ADMISSION_TABLE).expect("open table");
             // Invalid protobuf payload
             let garbage = vec![0xFF, 0xFF, 0xFF, 0xFF];
-            table.insert("corrupt-node", garbage.as_slice()).expect("insert corrupt");
+            table
+                .insert("corrupt-node", garbage.as_slice())
+                .expect("insert corrupt");
         }
         write_txn.commit().expect("commit raw");
     }
@@ -136,7 +142,8 @@ fn test_hydration_validates_record_identity_and_rejects_corrupted_payload() {
 
 #[test]
 fn test_export_records_fails_on_corrupt_entry() {
-    let temp_dir = std::env::temp_dir().join(format!("androgrid-export-corrupt-{}", std::process::id()));
+    let temp_dir =
+        std::env::temp_dir().join(format!("androgrid-export-corrupt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("export_corrupt.redb");
@@ -148,14 +155,19 @@ fn test_export_records_fails_on_corrupt_entry() {
         {
             let mut table = write_txn.open_table(ADMISSION_TABLE).expect("open table");
             let garbage = vec![0xFF, 0xFF, 0xFF];
-            table.insert("bad-entry", garbage.as_slice()).expect("insert bad entry");
+            table
+                .insert("bad-entry", garbage.as_slice())
+                .expect("insert bad entry");
         }
         write_txn.commit().expect("commit raw");
     }
 
     // Attempting to export must return Err rather than returning partial records with Ok
     let result = DurableAdmissionStore::open(&db_path);
-    assert!(result.is_err(), "Store open with corrupt entry must fail during hydration");
+    assert!(
+        result.is_err(),
+        "Store open with corrupt entry must fail during hydration"
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -207,8 +219,14 @@ fn test_migration_batch_seeding_and_replay_preservation() {
     let records = store2.export_records().expect("export");
     assert_eq!(records.len(), 4);
 
-    let shiba_record = records.iter().find(|r| r.node_id == "pixel-8-shiba-alpha5").unwrap();
-    assert_eq!(shiba_record.admitted_epoch_ms, 500, "Original timestamp must be preserved on replay");
+    let shiba_record = records
+        .iter()
+        .find(|r| r.node_id == "pixel-8-shiba-alpha5")
+        .unwrap();
+    assert_eq!(
+        shiba_record.admitted_epoch_ms, 500,
+        "Original timestamp must be preserved on replay"
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -219,9 +237,8 @@ fn test_density_and_concurrent_sync_throughput() {
     let _ = std::fs::remove_dir_all(&temp_dir);
     let db_path = temp_dir.join("density.redb");
 
-    let store = Arc::new(
-        DurableAdmissionStore::open_or_create(&db_path, true).expect("init store")
-    );
+    let store =
+        Arc::new(DurableAdmissionStore::open_or_create(&db_path, true).expect("init store"));
 
     // Pre-populate 1,000 workers
     let batch_nodes: Vec<String> = (0..1000).map(|i| format!("worker-{:05}", i)).collect();

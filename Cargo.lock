@@ -40,7 +40,6 @@ dependencies = [
  "proptest",
  "prost",
  "prost-build",
- "prost-types",
  "protoc-bin-vendored",
  "qrcode",
  "ratatui",

@@ -78,7 +78,7 @@ pub const APPROVED_ONBOARDING_BASELINE: &str = "0.0.1-alpha.6";
 /// Strips leading 'v' or 'V' prefixes and whitespace. Rejects malformed version strings.
 /// Traces to: [REQ-VER-001]
 pub fn parse_client_version(v: &str) -> Result<semver::Version, SchedulingError> {
-    let trimmed = v.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let trimmed = v.trim().trim_start_matches(['v', 'V']);
     semver::Version::parse(trimmed).map_err(|e| {
         SchedulingError::InvalidClientVersion(format!("Invalid SemVer client version '{v}': {e}"))
     })
@@ -6230,7 +6230,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         let db_path = temp_dir.join("admission.redb");
         let store = Arc::new(
-            crate::scheduler::admission_store::DurableAdmissionStore::open(&db_path).unwrap(),
+            crate::scheduler::admission_store::DurableAdmissionStore::open_or_create(
+                &db_path, true,
+            )
+            .unwrap(),
         );
         let rollout_store = Arc::new(crate::scheduler::rollout_store::RolloutStore::new());
 

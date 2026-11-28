@@ -406,8 +406,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let validated_ip = direct_lan_ip.or_else(|| {
-            let (direct_ip_or_host, _) =
-                androgrid_backend::resolve_direct_pairing_endpoint(&config.resolve_cluster_endpoint());
+            let (direct_ip_or_host, _) = androgrid_backend::resolve_direct_pairing_endpoint(
+                &config.resolve_cluster_endpoint(),
+            );
             match direct_ip_or_host {
                 Some(ref ip_or_host) if ip_or_host.parse::<std::net::IpAddr>().is_ok() => {
                     Some(ip_or_host.clone())
