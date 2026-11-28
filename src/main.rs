@@ -136,13 +136,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let default_inv = std::path::Path::new("androgrid-data").join("admitted_nodes.inventory");
         if default_inv.exists() {
-            if let Ok(count) = admission_store.load_inventory_file(&default_inv, "0.0.1-alpha.5", 0)
-            {
-                info!(
-                    count = count,
-                    "Loaded historical membership inventory from default path"
-                );
-            }
+            let count = admission_store
+                .load_inventory_file(&default_inv, "0.0.1-alpha.5", 0)
+                .map_err(|e| {
+                    format!(
+                        "Failed to load existing default historical membership inventory '{}': {e}",
+                        default_inv.display()
+                    )
+                })?;
+            info!(
+                count = count,
+                path = %default_inv.display(),
+                "Loaded historical membership inventory from default path"
+            );
         }
     }
 

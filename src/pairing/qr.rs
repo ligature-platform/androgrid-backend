@@ -124,31 +124,60 @@ pub fn resolve_direct_pairing_endpoint(cluster_endpoint: &str) -> (Option<String
     if let Some((h, p)) = stripped.rsplit_once(':') {
         if let Ok(port) = p.parse::<u16>() {
             let host = h.trim_start_matches('[').trim_end_matches(']').to_string();
-            // 1. Check explicit override ANDROGRID_HOST_IP first
-            if let Ok(host_ip) = std::env::var("ANDROGRID_HOST_IP") {
-                let trimmed = host_ip.trim();
-                if !trimmed.is_empty() {
-                    return (Some(trimmed.to_string()), Some(port));
+
+            // Check if host is an IP address or a hostname
+            match host.parse::<std::net::IpAddr>() {
+                Ok(ip) => {
+                    // Host is a numeric IP
+                    if ip.is_loopback() || ip.is_unspecified() {
+                        // 1. Check explicit override ANDROGRID_HOST_IP
+                        if let Ok(host_ip) = std::env::var("ANDROGRID_HOST_IP") {
+                            let trimmed = host_ip.trim();
+                            if let Ok(override_ip) = trimmed.parse::<std::net::IpAddr>() {
+                                if !override_ip.is_loopback() && !override_ip.is_unspecified() {
+                                    return (Some(trimmed.to_string()), Some(port));
+                                }
+                            }
+                        }
+                        // 2. Fallback to outbound LAN IPv4 detection
+                        if let Some(lan_ip) = crate::config::detect_outbound_lan_ipv4() {
+                            return (Some(lan_ip.to_string()), Some(port));
+                        }
+                        (None, Some(port))
+                    } else {
+                        // Routable numeric IP
+                        (Some(host), Some(port))
+                    }
+                }
+                Err(_) => {
+                    // Host is a hostname (e.g. cluster.internal, localhost)
+                    if host == "localhost" || host.is_empty() {
+                        if let Ok(host_ip) = std::env::var("ANDROGRID_HOST_IP") {
+                            let trimmed = host_ip.trim();
+                            if let Ok(override_ip) = trimmed.parse::<std::net::IpAddr>() {
+                                if !override_ip.is_loopback() && !override_ip.is_unspecified() {
+                                    return (Some(trimmed.to_string()), Some(port));
+                                }
+                            }
+                        }
+                        if let Some(lan_ip) = crate::config::detect_outbound_lan_ipv4() {
+                            return (Some(lan_ip.to_string()), Some(port));
+                        }
+                        (None, Some(port))
+                    } else {
+                        // Legitimate configured hostname authority (e.g., cluster.internal).
+                        // Preserve the hostname as the sole pairing authority and omit conflicting
+                        // direct IP hints so TLS SAN verification succeeds.
+                        (None, Some(port))
+                    }
                 }
             }
-            // 2. If cluster endpoint host is non-loopback, non-unspecified IP/hostname, use it
-            if host != "127.0.0.1"
-                && host != "localhost"
-                && host != "::1"
-                && host != "0.0.0.0"
-                && host != "::"
-                && !host.is_empty()
-            {
-                return (Some(host), Some(port));
-            }
-            // 3. Fallback to outbound LAN route detection
-            if let Some(lan_ip) = crate::config::detect_outbound_lan_ipv4() {
-                return (Some(lan_ip.to_string()), Some(port));
-            }
-            return (None, Some(port));
+        } else {
+            (None, None)
         }
+    } else {
+        (None, None)
     }
-    (None, None)
 }
 
 /// Compact device pairing payload scanned by the Android worker.

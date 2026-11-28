@@ -50,7 +50,5 @@ We standardize and pin the backend compiler toolchain baseline to **Rust 1.100.1
 ---
 
 ## Requirement Traceability
-- `[REQ-OP-001]`: Cluster onboarding and control-plane operation verified against the pinned compiler toolchain.
-- `[REQ-VER-001]`: Compatible control-plane execution supporting mobile onboarding baseline enforcement.
-- `[NFR-REL-001]`: Predictable control plane compilation and test execution.
+- `[REQ-OP-001]`: Control plane gRPC orchestrator compilation and test execution on pinned Rust 1.100.1 toolchain.
 - Gate L-02: Durable redb admission store integration validated on pinned Rust 1.100.1 toolchain.

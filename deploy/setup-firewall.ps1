@@ -225,6 +225,10 @@ switch ($Action) {
             $existing = Get-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue
             if ($existing) { $remaining += $r.Name }
         }
+        foreach ($oldName in $obsoleteRuleNames) {
+            $existing = Get-NetFirewallRule -Name $oldName -ErrorAction SilentlyContinue
+            if ($existing) { $remaining += $oldName }
+        }
         if ($remaining.Count -gt 0) {
             Write-Host "Error: Failed to remove rules: $($remaining -join ', ')" -ForegroundColor Red
             exit 1

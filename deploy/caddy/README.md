@@ -68,5 +68,6 @@ Because Caddy uses an internal certificate authority for local development and L
   Import `root.crt` into your browser or OS trusted root certification authorities store.
 - **For diagnostic API access with curl:**
   ```bash
-  curl -k -u admin:<your_password> https://192.168.1.100:8443/api/v1/cluster/status
+  curl --cacert /path/to/root.crt -u admin:<your_password> https://192.168.1.100:8443/api/snapshot
   ```
+  Note: `--cacert` verifies Caddy's TLS certificate chain against the local authority root certificate, and `/api/snapshot` exercises an authenticated cluster snapshot route on the dashboard service. For insecure connection troubleshooting only, `-k` may be used to bypass certificate verification, but should never be used to qualify production trust.

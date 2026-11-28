@@ -148,9 +148,9 @@ impl AndroGridService for AndroGridServiceImpl {
             )?
         } else {
             // New worker admission involves durable disk I/O; isolate on blocking pool guarded by single-permit semaphore
-            // Bound admission wait with a 5000ms timeout returning retryable unavailable status
+            // Bound admission wait with a 250ms timeout derived from [REQ-OP-001] (500 ms total registration budget)
             let permit = match tokio::time::timeout(
-                std::time::Duration::from_millis(5000),
+                std::time::Duration::from_millis(250),
                 self.admission_semaphore.clone().acquire_owned(),
             )
             .await
@@ -159,7 +159,7 @@ impl AndroGridService for AndroGridServiceImpl {
                 Ok(Err(_)) => return Err(Status::internal("Admission semaphore closed")),
                 Err(_) => {
                     return Err(Status::unavailable(
-                        "ADMISSION_QUEUE_BUSY: Registration queue wait timeout exceeded; retry with backoff",
+                        "ADMISSION_QUEUE_BUSY: Registration queue wait budget (250 ms) exceeded under contention; retry with backoff [REQ-OP-001]",
                     ));
                 }
             };

@@ -60,14 +60,15 @@ show_preview() {
     echo "              AndroGrid Inbound Firewall Configuration Preview (Linux)         "
     echo "================================================================================"
     echo "Detected Firewall Manager: $MANAGER"
-    echo "Remote Subnet Filter:      ${SUBNET:-Any (Default LAN)}"
+    echo "Remote Subnet Filter:      ${SUBNET:-Any (All Inbound Sources)}"
     echo "Web UI Ingress (Port 8080): DISABLED (Host-Local 127.0.0.1:8080 only; use Caddy for TLS proxy)"
     echo ""
     echo "Target Inbound Rules:"
     echo "  - [TCP] Port 50051 : AndroGrid Worker Control Plane gRPC [REQ-OP-001]"
     echo "  - [UDP] Port 5353  : Multicast DNS Discovery Responder [REQ-OP-001]"
     echo ""
-    echo "Obsolete / Broad Rules to be Removed: (Port 8080 / legacy unauthenticated ingress)"
+    echo "Owned Rules to be Migrated / Purged:"
+    echo "  - Prior AndroGrid rules across all previously configured subnets"
     echo "================================================================================"
 }
 
@@ -185,22 +186,18 @@ case "$ACTION" in
                 ;;
             iptables)
                 echo "Configuring iptables rules..."
-                # Idempotently clean prior owned rules in a loop to avoid duplicate accumulation
-                while iptables -D INPUT -p tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT 2>/dev/null; do :; done
-                while iptables -D INPUT -p udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT 2>/dev/null; do :; done
-                if [ -n "$SUBNET" ]; then
-                    while iptables -D INPUT -s "$SUBNET" -p tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT 2>/dev/null; do :; done
-                    while iptables -D INPUT -s "$SUBNET" -p udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT 2>/dev/null; do :; done
-                fi
+                # Remove all prior AndroGrid rules across all subnets to guarantee complete policy migration
+                while iptables -D INPUT $(iptables -L INPUT --line-numbers -n | grep -E "AndroGrid Control Plane gRPC|AndroGrid mDNS Responder" | head -n 1 | awk '{print $1}') 2>/dev/null; do :; done
 
+                # Insert rules before any terminal DROP / REJECT
                 if [ -n "$SUBNET" ]; then
-                    iptables -A INPUT -s "$SUBNET" -p tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT
-                    iptables -A INPUT -s "$SUBNET" -p udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT
+                    iptables -I INPUT 1 -s "$SUBNET" -p tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT
+                    iptables -I INPUT 2 -s "$SUBNET" -p udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT
                 else
-                    iptables -A INPUT -p tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT
-                    iptables -A INPUT -p udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT
+                    iptables -I INPUT 1 -p tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT
+                    iptables -I INPUT 2 -p udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT
                 fi
-                echo "[OK] iptables rules inserted."
+                echo "[OK] iptables rules configured at head of INPUT chain."
                 ;;
             *)
                 echo "Error: Cannot automatically configure firewall: no supported firewall manager active." >&2
@@ -234,39 +231,50 @@ case "$ACTION" in
         case "$MANAGER" in
             ufw)
                 echo "Removing ufw rules..."
-                if [ -n "$SUBNET" ]; then
-                    ufw delete allow from "$SUBNET" to any port 50051 proto tcp 2>/dev/null || true
-                    ufw delete allow from "$SUBNET" to any port 5353 proto udp 2>/dev/null || true
-                fi
-                ufw delete allow 50051/tcp 2>/dev/null || true
-                ufw delete allow 5353/udp 2>/dev/null || true
-                ufw delete allow 8080/tcp 2>/dev/null || true
+                while ufw status numbered 2>/dev/null | grep "AndroGrid" | head -n 1 | sed -E 's/\[ *([0-9]+)\].*/\1/' | xargs -r -I {} ufw --force delete {} 2>/dev/null; do :; done
                 ;;
             firewalld)
                 echo "Removing firewalld rules..."
-                if [ -n "$SUBNET" ]; then
-                    firewall-cmd --permanent --remove-rich-rule="rule family='ipv4' source address='$SUBNET' port port='50051' protocol='tcp' accept" 2>/dev/null || true
-                    firewall-cmd --permanent --remove-rich-rule="rule family='ipv4' source address='$SUBNET' port port='5353' protocol='udp' accept" 2>/dev/null || true
-                fi
-                firewall-cmd --permanent --remove-port=50051/tcp 2>/dev/null || true
-                firewall-cmd --permanent --remove-port=5353/udp 2>/dev/null || true
-                firewall-cmd --permanent --remove-port=8080/tcp 2>/dev/null || true
+                ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'public')"
+                for r in $(firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null | grep -E "port='50051'|port='5353'"); do
+                    firewall-cmd --permanent --zone="$ZONE" --remove-rich-rule="$r" 2>/dev/null || true
+                done
+                firewall-cmd --permanent --zone="$ZONE" --remove-port=50051/tcp 2>/dev/null || true
+                firewall-cmd --permanent --zone="$ZONE" --remove-port=5353/udp 2>/dev/null || true
                 firewall-cmd --reload
                 ;;
             iptables)
                 echo "Removing iptables rules..."
-                while iptables -D INPUT -p tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT 2>/dev/null; do :; done
-                while iptables -D INPUT -p udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT 2>/dev/null; do :; done
-                if [ -n "$SUBNET" ]; then
-                    while iptables -D INPUT -s "$SUBNET" -p tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT 2>/dev/null; do :; done
-                    while iptables -D INPUT -s "$SUBNET" -p udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT 2>/dev/null; do :; done
-                fi
+                while iptables -D INPUT $(iptables -L INPUT --line-numbers -n | grep -E "AndroGrid Control Plane gRPC|AndroGrid mDNS Responder" | head -n 1 | awk '{print $1}') 2>/dev/null; do :; done
                 ;;
             *)
                 echo "No active firewall manager found to remove rules from."
                 ;;
         esac
-        echo "[OK] Rules removed."
+
+        # Verify complete truthful absence of owned rules
+        case "$MANAGER" in
+            iptables)
+                if iptables -L INPUT -n 2>/dev/null | grep -q -E "AndroGrid Control Plane gRPC|AndroGrid mDNS Responder"; then
+                    echo "Error: Failed to remove all AndroGrid iptables rules." >&2
+                    exit 1
+                fi
+                ;;
+            ufw)
+                if ufw status verbose 2>/dev/null | grep -q "AndroGrid"; then
+                    echo "Error: Failed to remove all AndroGrid ufw rules." >&2
+                    exit 1
+                fi
+                ;;
+            firewalld)
+                ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'public')"
+                if firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null | grep -q -E "port='50051'|port='5353'"; then
+                    echo "Error: Failed to remove all AndroGrid firewalld rules." >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        echo "[OK] All AndroGrid firewall rules verified removed."
         exit 0
         ;;
 esac

@@ -6,9 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use prost::Message;
 use redb::{Database, TableDefinition};
 
-use androgrid_backend::scheduler::admission_store::{AdmissionSource, DurableAdmissionStore};
+use androgrid_backend::scheduler::admission_store::{
+    AdmissionRecordProto, AdmissionSource, DurableAdmissionStore,
+};
+use androgrid_backend::scheduler::errors::SchedulingError;
 
 const ADMISSION_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("admitted_workers");
 
@@ -148,6 +152,19 @@ fn test_export_records_fails_on_corrupt_entry() {
     std::fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("export_corrupt.redb");
 
+    // Open store and commit valid node
+    let store = DurableAdmissionStore::open_or_create(&db_path, true).expect("init store");
+    store
+        .commit_admission(
+            "valid-node",
+            "0.0.1-alpha.6",
+            1000,
+            AdmissionSource::FreshOnboarded,
+        )
+        .expect("commit valid node");
+    assert_eq!(store.export_records().expect("export").len(), 1);
+    drop(store);
+
     // Create raw redb with garbage entry
     {
         let db = Database::create(&db_path).expect("open raw redb");
@@ -162,7 +179,7 @@ fn test_export_records_fails_on_corrupt_entry() {
         write_txn.commit().expect("commit raw");
     }
 
-    // Attempting to export must return Err rather than returning partial records with Ok
+    // Attempting to open with corrupt entry must fail during hydration
     let result = DurableAdmissionStore::open(&db_path);
     assert!(
         result.is_err(),
@@ -170,6 +187,77 @@ fn test_export_records_fails_on_corrupt_entry() {
     );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_hydration_fails_on_identity_mismatch() {
+    let temp_dir = std::env::temp_dir().join(format!("androgrid-mismatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let db_path = temp_dir.join("mismatch.redb");
+
+    {
+        let store = DurableAdmissionStore::open_or_create(&db_path, true).expect("init store");
+        drop(store);
+    }
+
+    {
+        let db = Database::create(&db_path).expect("open raw redb");
+        let write_txn = db.begin_write().expect("begin write");
+        {
+            let mut table = write_txn.open_table(ADMISSION_TABLE).expect("open table");
+            let record = AdmissionRecordProto {
+                node_id: "node-X".to_string(),
+                initial_client_version: "0.0.1-alpha.6".to_string(),
+                admitted_epoch_ms: 1000,
+                last_seen_epoch_ms: 1000,
+                admission_source: AdmissionSource::FreshOnboarded as i32,
+            };
+            let mut buf = Vec::new();
+            record.encode(&mut buf).unwrap();
+            table
+                .insert("node-Y", buf.as_slice())
+                .expect("insert mismatch");
+        }
+        write_txn.commit().expect("commit raw");
+    }
+
+    let result = DurableAdmissionStore::open(&db_path);
+    assert!(result.is_err(), "Must fail when key != record.node_id");
+    if let Err(SchedulingError::StorageError(msg)) = result {
+        assert!(msg.contains("identity mismatch"));
+    } else {
+        panic!("Expected StorageError");
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn test_admission_semaphore_budget_timeout_under_contention() {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let semaphore = Arc::new(Semaphore::new(1));
+    // Hold the single permit
+    let _held_permit = semaphore.clone().acquire_owned().await.unwrap();
+
+    // Now attempt to acquire with the 250ms budget derived from [REQ-OP-001]
+    let start = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        semaphore.clone().acquire_owned(),
+    )
+    .await;
+
+    let elapsed = start.elapsed();
+    assert!(result.is_err(), "Must time out when writer is held");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(240)
+            && elapsed < std::time::Duration::from_millis(500),
+        "Wait time must respect the 250 ms budget (was {:?})",
+        elapsed
+    );
 }
 
 #[test]

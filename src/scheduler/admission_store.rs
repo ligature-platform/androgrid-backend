@@ -430,3 +430,101 @@ impl DurableAdmissionStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_export_records_fails_on_corrupt_entry_live() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "androgrid-export-corrupt-live-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let db_path = temp_dir.join("live.redb");
+
+        let store = DurableAdmissionStore::open_or_create(&db_path, true).expect("init store");
+        store
+            .commit_admission(
+                "node-valid",
+                "0.0.1-alpha.6",
+                1000,
+                AdmissionSource::FreshOnboarded,
+            )
+            .expect("commit valid node");
+        assert_eq!(store.export_records().expect("export valid").len(), 1);
+
+        // Access the live db handle directly to corrupt a table entry after successful open
+        let db = store.db.as_ref().expect("db handle");
+        let write_txn = db.begin_write().expect("begin write");
+        {
+            let mut table = write_txn.open_table(ADMISSION_TABLE).expect("open table");
+            table
+                .insert("corrupt-node", [0xFF, 0xFF, 0xFF].as_slice())
+                .expect("insert corrupt");
+        }
+        write_txn.commit().expect("commit raw corrupt");
+
+        // export_records on the LIVE store handle must return Err rather than partial records
+        let export_result = store.export_records();
+        assert!(
+            export_result.is_err(),
+            "export_records must fail on corrupt table entry"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_hydration_fails_on_identity_mismatch() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "androgrid-hydration-mismatch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let db_path = temp_dir.join("mismatch.redb");
+
+        {
+            let store = DurableAdmissionStore::open_or_create(&db_path, true).expect("init store");
+            drop(store);
+        }
+
+        {
+            let db = Database::create(&db_path).expect("open raw redb");
+            let write_txn = db.begin_write().expect("begin write");
+            {
+                let mut table = write_txn.open_table(ADMISSION_TABLE).expect("open table");
+                let record = AdmissionRecordProto {
+                    node_id: "node-A".to_string(),
+                    initial_client_version: "0.0.1-alpha.6".to_string(),
+                    admitted_epoch_ms: 1000,
+                    last_seen_epoch_ms: 1000,
+                    admission_source: AdmissionSource::FreshOnboarded as i32,
+                };
+                let mut buf = Vec::new();
+                record.encode(&mut buf).unwrap();
+                table
+                    .insert("node-B", buf.as_slice())
+                    .expect("insert mismatch");
+            }
+            write_txn.commit().expect("commit raw");
+        }
+
+        let result = DurableAdmissionStore::open(&db_path);
+        assert!(
+            result.is_err(),
+            "Hydration must fail when key != record.node_id"
+        );
+        if let Err(SchedulingError::StorageError(msg)) = result {
+            assert!(
+                msg.contains("identity mismatch"),
+                "Error must cite identity mismatch: {msg}"
+            );
+        } else {
+            panic!("Expected StorageError");
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}

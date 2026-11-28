@@ -36,7 +36,7 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Static Analysis (Clippy)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Build and Verify HTTP Benchmark WASM Workload
         run: |
@@ -44,10 +44,10 @@ jobs:
           cargo build --manifest-path workloads/http-benchmark/Cargo.toml --target wasm32-wasip1 --release
 
       - name: Execute Unit and Property Tests
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
       - name: Verify Section 8 Gherkin BDD Acceptance Suite
-        run: cargo test --test bdd_acceptance_spec
+        run: cargo test --locked --test bdd_acceptance_spec
 
       - name: Verify Automated Hardware Cluster Smoke Test Runner
         run: |
