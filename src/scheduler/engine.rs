@@ -147,6 +147,20 @@ impl ClusterScheduler {
         )
     }
 
+    /// Creates a cluster scheduler with a dedicated durable admission store.
+    ///
+    /// Traces to: ADR-012, [REQ-OP-001], [REQ-VER-001]
+    pub fn with_admission_store(
+        admission_store: Arc<crate::scheduler::admission_store::DurableAdmissionStore>,
+    ) -> Self {
+        Self::with_options_and_stores(
+            false,
+            ThermalPolicy::default(),
+            Arc::new(crate::scheduler::rollout_store::RolloutStore::new()),
+            admission_store,
+        )
+    }
+
     /// Creates a cluster scheduler with explicit options and a dedicated durable rollout store.
     ///
     /// Traces to: ADR-010, [INV-006], [REQ-OP-001], [REQ-OP-002]

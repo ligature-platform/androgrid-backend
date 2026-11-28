@@ -70,6 +70,11 @@ impl AndroGridServiceImpl {
         }
     }
 
+    /// Returns the internal admission queue semaphore (for observability and contention testing).
+    pub fn admission_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        self.admission_semaphore.clone()
+    }
+
     /// Helper to get current epoch timestamp in seconds.
     fn now_epoch_s() -> u64 {
         SystemTime::now()

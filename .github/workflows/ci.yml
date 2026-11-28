@@ -54,6 +54,10 @@ jobs:
           python3 -m unittest discover -s tests -p "test_smoke_runner.py"
           python3 tools/smoke/test_hardware_cluster.py --dry-run
 
+      - name: Verify Inbound Firewall Lifecycle and Migration
+        run: |
+          bash tests/verify_firewall_lifecycle.sh
+
       - name: Verify ISO 29148 Traceability & Architecture Decision Records
         run: |
           python3 tools/docs/verify_traceability.py

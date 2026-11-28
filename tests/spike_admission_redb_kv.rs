@@ -234,30 +234,97 @@ fn test_hydration_fails_on_identity_mismatch() {
 }
 
 #[tokio::test]
-async fn test_admission_semaphore_budget_timeout_under_contention() {
+async fn test_admission_service_budget_timeout_under_contention() {
+    use androgrid_backend::proto::androgrid::v1::{
+        andro_grid_service_server::AndroGridService, ExecutionEngine, NetworkTransportType,
+        NodeCapabilities, RegisterNodeRequest, SyncNodeStateRequest,
+    };
+    use androgrid_backend::scheduler::{admission_store::DurableAdmissionStore, ClusterScheduler};
+    use androgrid_backend::transport::service::AndroGridServiceImpl;
     use std::sync::Arc;
-    use tokio::sync::Semaphore;
+    use tonic::{Code, Request};
 
-    let semaphore = Arc::new(Semaphore::new(1));
-    // Hold the single permit
-    let _held_permit = semaphore.clone().acquire_owned().await.unwrap();
+    let temp_dir =
+        std::env::temp_dir().join(format!("androgrid-contention-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let db_path = temp_dir.join("contention.redb");
 
-    // Now attempt to acquire with the 250ms budget derived from [REQ-OP-001]
+    let admission_store = Arc::new(
+        DurableAdmissionStore::open_or_create(&db_path, true).expect("init admission store"),
+    );
+    let scheduler = Arc::new(ClusterScheduler::with_admission_store(admission_store));
+    let service = AndroGridServiceImpl::with_artifact_store(
+        scheduler.clone(),
+        Arc::new(androgrid_backend::artifact::ArtifactStore::new()),
+    );
+
+    // Hold the single admission permit on the production service to simulate in-flight disk admission contention
+    let _held_permit = service.admission_semaphore().acquire_owned().await.unwrap();
+
+    let reg_req = RegisterNodeRequest {
+        node_id: "contended-node-01".to_string(),
+        client_version: "0.0.1-alpha.6".to_string(),
+        capabilities: Some(NodeCapabilities {
+            is_rooted: false,
+            supported_engines: vec![ExecutionEngine::WasmWasi as i32],
+            cpu_cores: 8,
+            total_ram_bytes: 8 * 1024 * 1024 * 1024,
+            os_version: "14".to_string(),
+            abi: "arm64-v8a".to_string(),
+            is_metered: false,
+            current_transport: NetworkTransportType::NetworkTransportWifiLan as i32,
+            max_cellular_task_duration_seconds: 180,
+            battery_temperature_celsius: 25,
+            thermal_status: 0,
+        }),
+        labels: std::collections::HashMap::new(),
+        last_upgrade_outcome: None,
+    };
+
     let start = std::time::Instant::now();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_millis(250),
-        semaphore.clone().acquire_owned(),
-    )
-    .await;
-
+    let result = service.register_node(Request::new(reg_req)).await;
     let elapsed = start.elapsed();
-    assert!(result.is_err(), "Must time out when writer is held");
+
+    assert!(result.is_err(), "Must fail under contention");
+    let status = result.unwrap_err();
+    assert_eq!(
+        status.code(),
+        Code::Unavailable,
+        "Contention must return UNAVAILABLE for retryable backoff"
+    );
+    assert!(
+        status.message().contains("ADMISSION_QUEUE_BUSY"),
+        "Status message must cite ADMISSION_QUEUE_BUSY (was: {})",
+        status.message()
+    );
     assert!(
         elapsed >= std::time::Duration::from_millis(240)
             && elapsed < std::time::Duration::from_millis(500),
-        "Wait time must respect the 250 ms budget (was {:?})",
+        "Wait time must respect the 250 ms budget derived from [REQ-OP-001] (was {:?})",
         elapsed
     );
+
+    // Verify runtime responsiveness: already-admitted workers calling sync_node_state
+    // proceed without being blocked by the admission semaphore
+    let sync_req = SyncNodeStateRequest {
+        node_id: "admitted-worker-01".to_string(),
+        session_token: "dummy-token".to_string(),
+        active_tasks: vec![],
+        completed_tasks: vec![],
+        last_upgrade_outcome: None,
+    };
+    let sync_start = std::time::Instant::now();
+    let sync_result = service.sync_node_state(Request::new(sync_req)).await;
+    let sync_elapsed = sync_start.elapsed();
+    // sync_node_state does not acquire admission semaphore; it responds immediately (< 50 ms)
+    assert!(
+        sync_elapsed < std::time::Duration::from_millis(50),
+        "sync_node_state must not be blocked by admission contention (took {:?})",
+        sync_elapsed
+    );
+    assert!(sync_result.is_err() || sync_result.is_ok());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[test]

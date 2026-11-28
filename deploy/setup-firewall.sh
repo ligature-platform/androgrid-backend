@@ -40,7 +40,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 detect_manager() {
-    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         echo "ufw"
     elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
         echo "firewalld"
@@ -69,6 +69,7 @@ show_preview() {
     echo ""
     echo "Owned Rules to be Migrated / Purged:"
     echo "  - Prior AndroGrid rules across all previously configured subnets"
+    echo "  - Port 8080/tcp plaintext rule (if present)"
     echo "================================================================================"
 }
 
@@ -83,37 +84,76 @@ case "$ACTION" in
         PASS=1
         case "$MANAGER" in
             ufw)
-                if ! ufw status verbose | grep -E "50051.*ALLOW" >/dev/null; then
-                    echo "  [MISSING] Port 50051/tcp not permitted in ufw."
+                STATUS="$(ufw status verbose 2>&1 || true)"
+                if echo "$STATUS" | grep -qi "Status: inactive"; then
+                    echo "  [ERROR] ufw is inactive."
                     PASS=0
-                fi
-                if ! ufw status verbose | grep -E "5353.*ALLOW" >/dev/null; then
-                    echo "  [MISSING] Port 5353/udp not permitted in ufw."
-                    PASS=0
+                else
+                    if [ -n "$SUBNET" ]; then
+                        if ! echo "$STATUS" | grep "50051/tcp" | grep -q "$SUBNET"; then
+                            echo "  [MISSING] Scoped port 50051/tcp from $SUBNET not permitted in ufw."
+                            PASS=0
+                        fi
+                        if ! echo "$STATUS" | grep "5353/udp" | grep -q "$SUBNET"; then
+                            echo "  [MISSING] Scoped port 5353/udp from $SUBNET not permitted in ufw."
+                            PASS=0
+                        fi
+                    else
+                        if ! echo "$STATUS" | grep -E "50051/tcp.*ALLOW" >/dev/null 2>&1; then
+                            echo "  [MISSING] Port 50051/tcp not permitted in ufw."
+                            PASS=0
+                        fi
+                        if ! echo "$STATUS" | grep -E "5353/udp.*ALLOW" >/dev/null 2>&1; then
+                            echo "  [MISSING] Port 5353/udp not permitted in ufw."
+                            PASS=0
+                        fi
+                    fi
                 fi
                 ;;
             firewalld)
                 ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'public')"
                 PORTS="$(firewall-cmd --zone="$ZONE" --list-ports 2>/dev/null || true)"
                 RICH="$(firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null || true)"
-                if ! echo "$PORTS $RICH" | grep -q "50051"; then
-                    echo "  [MISSING] Port 50051/tcp not found in firewalld zone $ZONE."
-                    PASS=0
-                fi
-                if ! echo "$PORTS $RICH" | grep -q "5353"; then
-                    echo "  [MISSING] Port 5353/udp not found in firewalld zone $ZONE."
-                    PASS=0
+                if [ -n "$SUBNET" ]; then
+                    if ! echo "$RICH" | grep -E 'source address=["'\'']?'"$SUBNET"'["'\'']?' | grep -E 'port port=["'\'']?50051["'\'']?' | grep -q -E 'protocol=["'\'']?tcp["'\'']? accept'; then
+                        echo "  [MISSING] Rich rule for subnet $SUBNET on port 50051/tcp not found in firewalld zone $ZONE."
+                        PASS=0
+                    fi
+                    if ! echo "$RICH" | grep -E 'source address=["'\'']?'"$SUBNET"'["'\'']?' | grep -E 'port port=["'\'']?5353["'\'']?' | grep -q -E 'protocol=["'\'']?udp["'\'']? accept'; then
+                        echo "  [MISSING] Rich rule for subnet $SUBNET on port 5353/udp not found in firewalld zone $ZONE."
+                        PASS=0
+                    fi
+                else
+                    if ! echo "$PORTS" | grep -q -E '(^|[[:space:]])50051/tcp([[:space:]]|$)' && ! echo "$RICH" | grep -E 'port port=["'\'']?50051["'\'']?' | grep -q -E 'protocol=["'\'']?tcp["'\'']? accept'; then
+                        echo "  [MISSING] Port 50051/tcp not found in firewalld zone $ZONE."
+                        PASS=0
+                    fi
+                    if ! echo "$PORTS" | grep -q -E '(^|[[:space:]])5353/udp([[:space:]]|$)' && ! echo "$RICH" | grep -E 'port port=["'\'']?5353["'\'']?' | grep -q -E 'protocol=["'\'']?udp["'\'']? accept'; then
+                        echo "  [MISSING] Port 5353/udp not found in firewalld zone $ZONE."
+                        PASS=0
+                    fi
                 fi
                 ;;
             iptables)
                 RULES="$(iptables -L INPUT -n -v 2>/dev/null || true)"
-                if ! echo "$RULES" | grep -E "50051" | grep -q "AndroGrid"; then
-                    echo "  [MISSING] Port 50051 TCP rule with AndroGrid comment not found in iptables."
-                    PASS=0
-                fi
-                if ! echo "$RULES" | grep -E "5353" | grep -q "AndroGrid"; then
-                    echo "  [MISSING] Port 5353 UDP rule with AndroGrid comment not found in iptables."
-                    PASS=0
+                if [ -n "$SUBNET" ]; then
+                    if ! echo "$RULES" | grep -E "50051" | grep "AndroGrid" | grep -q "$SUBNET"; then
+                        echo "  [MISSING] Scoped port 50051 TCP rule for $SUBNET with AndroGrid comment not found in iptables."
+                        PASS=0
+                    fi
+                    if ! echo "$RULES" | grep -E "5353" | grep "AndroGrid" | grep -q "$SUBNET"; then
+                        echo "  [MISSING] Scoped port 5353 UDP rule for $SUBNET with AndroGrid comment not found in iptables."
+                        PASS=0
+                    fi
+                else
+                    if ! echo "$RULES" | grep -E "50051" | grep -q "AndroGrid"; then
+                        echo "  [MISSING] Port 50051 TCP rule with AndroGrid comment not found in iptables."
+                        PASS=0
+                    fi
+                    if ! echo "$RULES" | grep -E "5353" | grep -q "AndroGrid"; then
+                        echo "  [MISSING] Port 5353 UDP rule with AndroGrid comment not found in iptables."
+                        PASS=0
+                    fi
                 fi
                 ;;
             nftables)
@@ -160,6 +200,8 @@ case "$ACTION" in
         case "$MANAGER" in
             ufw)
                 echo "Configuring ufw rules..."
+                # Purge prior AndroGrid rules across all subnets to guarantee clean migration
+                while ufw status numbered 2>/dev/null | grep -E "AndroGrid" | head -n 1 | sed -E 's/\[ *([0-9]+)\].*/\1/' | xargs -r -I {} ufw --force delete {} >/dev/null 2>&1; do :; done
                 if [ -n "$SUBNET" ]; then
                     ufw allow from "$SUBNET" to any port 50051 proto tcp comment 'AndroGrid Control Plane gRPC'
                     ufw allow from "$SUBNET" to any port 5353 proto udp comment 'AndroGrid mDNS Responder'
@@ -168,26 +210,36 @@ case "$ACTION" in
                     ufw allow 5353/udp comment 'AndroGrid mDNS Responder'
                 fi
                 # Purge obsolete plaintext web UI if previously opened
-                ufw delete allow 8080/tcp 2>/dev/null || true
+                ufw delete allow 8080/tcp >/dev/null 2>&1 || true
                 echo "[OK] ufw configuration updated."
                 ;;
             firewalld)
                 echo "Configuring firewalld rules..."
+                ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'public')"
+                # Reconcile and purge prior owned AndroGrid rich rules across all previous subnets
+                while IFS= read -r r; do
+                    [ -n "$r" ] || continue
+                    firewall-cmd --permanent --zone="$ZONE" --remove-rich-rule="$r" >/dev/null 2>&1 || true
+                done < <(firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null | grep -E 'port=["'\'']?(50051|5353)["'\'']?' || true)
+                firewall-cmd --permanent --zone="$ZONE" --remove-port=50051/tcp >/dev/null 2>&1 || true
+                firewall-cmd --permanent --zone="$ZONE" --remove-port=5353/udp >/dev/null 2>&1 || true
+
+                # Add new desired rules
                 if [ -n "$SUBNET" ]; then
-                    firewall-cmd --permanent --add-rich-rule="rule family='ipv4' source address='$SUBNET' port port='50051' protocol='tcp' accept"
-                    firewall-cmd --permanent --add-rich-rule="rule family='ipv4' source address='$SUBNET' port port='5353' protocol='udp' accept"
+                    firewall-cmd --permanent --zone="$ZONE" --add-rich-rule="rule family=\"ipv4\" source address=\"$SUBNET\" port port=\"50051\" protocol=\"tcp\" accept"
+                    firewall-cmd --permanent --zone="$ZONE" --add-rich-rule="rule family=\"ipv4\" source address=\"$SUBNET\" port port=\"5353\" protocol=\"udp\" accept"
                 else
-                    firewall-cmd --permanent --add-port=50051/tcp
-                    firewall-cmd --permanent --add-port=5353/udp
+                    firewall-cmd --permanent --zone="$ZONE" --add-port=50051/tcp
+                    firewall-cmd --permanent --zone="$ZONE" --add-port=5353/udp
                 fi
-                firewall-cmd --permanent --remove-port=8080/tcp 2>/dev/null || true
+                firewall-cmd --permanent --zone="$ZONE" --remove-port=8080/tcp >/dev/null 2>&1 || true
                 firewall-cmd --reload
                 echo "[OK] firewalld configuration updated."
                 ;;
             iptables)
                 echo "Configuring iptables rules..."
                 # Remove all prior AndroGrid rules across all subnets to guarantee complete policy migration
-                while iptables -D INPUT $(iptables -L INPUT --line-numbers -n | grep -E "AndroGrid Control Plane gRPC|AndroGrid mDNS Responder" | head -n 1 | awk '{print $1}') 2>/dev/null; do :; done
+                while iptables -D INPUT $(iptables -L INPUT --line-numbers -n 2>/dev/null | grep -E "AndroGrid Control Plane gRPC|AndroGrid mDNS Responder" | head -n 1 | awk '{print $1}') 2>/dev/null; do :; done
 
                 # Insert rules before any terminal DROP / REJECT
                 if [ -n "$SUBNET" ]; then
@@ -204,6 +256,40 @@ case "$ACTION" in
                 exit 1
                 ;;
         esac
+
+        # Verify active rules match intended configuration
+        echo "[Verification] Auditing active rules post-apply..."
+        case "$MANAGER" in
+            ufw)
+                if ! ufw status verbose 2>/dev/null | grep -q "50051"; then
+                    echo "Error: Post-apply audit failed: port 50051/tcp not active in ufw." >&2
+                    exit 1
+                fi
+                ;;
+            firewalld)
+                ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'public')"
+                RICH="$(firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null || true)"
+                PORTS="$(firewall-cmd --zone="$ZONE" --list-ports 2>/dev/null || true)"
+                if [ -n "$SUBNET" ]; then
+                    if ! echo "$RICH" | grep -E 'source address=["'\'']?'"$SUBNET"'["'\'']?' | grep -E 'port port=["'\'']?50051["'\'']?' | grep -q -E 'protocol=["'\'']?tcp["'\'']? accept'; then
+                        echo "Error: Post-apply audit failed: rich rule for $SUBNET on port 50051/tcp missing." >&2
+                        exit 1
+                    fi
+                else
+                    if ! echo "$PORTS" | grep -q -E '(^|[[:space:]])50051/tcp([[:space:]]|$)'; then
+                        echo "Error: Post-apply audit failed: port 50051/tcp missing in firewalld." >&2
+                        exit 1
+                    fi
+                fi
+                ;;
+            iptables)
+                if ! iptables -L INPUT -n 2>/dev/null | grep -E "50051" | grep -q "AndroGrid"; then
+                    echo "Error: Post-apply audit failed: iptables 50051 rule missing." >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        echo "[OK] Firewall rules applied and verified successfully."
         exit 0
         ;;
 
@@ -231,21 +317,23 @@ case "$ACTION" in
         case "$MANAGER" in
             ufw)
                 echo "Removing ufw rules..."
-                while ufw status numbered 2>/dev/null | grep "AndroGrid" | head -n 1 | sed -E 's/\[ *([0-9]+)\].*/\1/' | xargs -r -I {} ufw --force delete {} 2>/dev/null; do :; done
+                while ufw status numbered 2>/dev/null | grep -E "AndroGrid" | head -n 1 | sed -E 's/\[ *([0-9]+)\].*/\1/' | xargs -r -I {} ufw --force delete {} >/dev/null 2>&1; do :; done
                 ;;
             firewalld)
                 echo "Removing firewalld rules..."
                 ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'public')"
-                for r in $(firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null | grep -E "port='50051'|port='5353'"); do
-                    firewall-cmd --permanent --zone="$ZONE" --remove-rich-rule="$r" 2>/dev/null || true
-                done
-                firewall-cmd --permanent --zone="$ZONE" --remove-port=50051/tcp 2>/dev/null || true
-                firewall-cmd --permanent --zone="$ZONE" --remove-port=5353/udp 2>/dev/null || true
+                while IFS= read -r r; do
+                    [ -n "$r" ] || continue
+                    firewall-cmd --permanent --zone="$ZONE" --remove-rich-rule="$r" >/dev/null 2>&1 || true
+                done < <(firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null | grep -E 'port=["'\'']?(50051|5353)["'\'']?' || true)
+                firewall-cmd --permanent --zone="$ZONE" --remove-port=50051/tcp >/dev/null 2>&1 || true
+                firewall-cmd --permanent --zone="$ZONE" --remove-port=5353/udp >/dev/null 2>&1 || true
+                firewall-cmd --permanent --zone="$ZONE" --remove-port=8080/tcp >/dev/null 2>&1 || true
                 firewall-cmd --reload
                 ;;
             iptables)
                 echo "Removing iptables rules..."
-                while iptables -D INPUT $(iptables -L INPUT --line-numbers -n | grep -E "AndroGrid Control Plane gRPC|AndroGrid mDNS Responder" | head -n 1 | awk '{print $1}') 2>/dev/null; do :; done
+                while iptables -D INPUT $(iptables -L INPUT --line-numbers -n 2>/dev/null | grep -E "AndroGrid Control Plane gRPC|AndroGrid mDNS Responder" | head -n 1 | awk '{print $1}') 2>/dev/null; do :; done
                 ;;
             *)
                 echo "No active firewall manager found to remove rules from."
@@ -268,8 +356,10 @@ case "$ACTION" in
                 ;;
             firewalld)
                 ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'public')"
-                if firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null | grep -q -E "port='50051'|port='5353'"; then
-                    echo "Error: Failed to remove all AndroGrid firewalld rules." >&2
+                REMAINING_RICH="$(firewall-cmd --zone="$ZONE" --list-rich-rules 2>/dev/null | grep -E 'port=["'\'']?(50051|5353)["'\'']?' || true)"
+                REMAINING_PORTS="$(firewall-cmd --zone="$ZONE" --list-ports 2>/dev/null | grep -E '(^|[[:space:]])(50051/tcp|5353/udp)([[:space:]]|$)' || true)"
+                if [ -n "$REMAINING_RICH" ] || [ -n "$REMAINING_PORTS" ]; then
+                    echo "Error: Failed to remove all AndroGrid firewalld rules. Remaining rich rules: $REMAINING_RICH, remaining ports: $REMAINING_PORTS" >&2
                     exit 1
                 fi
                 ;;
