@@ -126,7 +126,7 @@ echo "=== Running Firewall Lifecycle Verification ==="
 # ------------------------------------------------------------------------------
 echo "==> Case 1: Checking missing rules on clean state..."
 set +e
-"${FIREWALL_HELPER}" --check
+bash "${FIREWALL_HELPER}" --check
 CHECK_RESULT=$?
 set -e
 if [ "$CHECK_RESULT" -eq 0 ]; then
@@ -143,7 +143,7 @@ echo "==> Case 2: Applying subnet-scoped rules and verifying unrelated rule pres
 echo 'rule family="ipv4" source address="10.99.0.1" port port="22" protocol="tcp" accept' > "${RICH_RULES_FILE}"
 echo "22/tcp" > "${PORTS_FILE}"
 
-"${FIREWALL_HELPER}" --apply --subnet 192.168.1.0/24 -y
+bash "${FIREWALL_HELPER}" --apply --subnet 192.168.1.0/24 -y
 
 # Verify unrelated rules preserved
 if ! grep -q 'port="22"' "${RICH_RULES_FILE}"; then
@@ -166,10 +166,10 @@ echo "PASS: Scoped rules applied; unrelated rules preserved."
 # Test 3: Audit check with exact subnet matching
 # ------------------------------------------------------------------------------
 echo "==> Case 3: Verifying exact policy check..."
-"${FIREWALL_HELPER}" --check --subnet 192.168.1.0/24
+bash "${FIREWALL_HELPER}" --check --subnet 192.168.1.0/24
 
 set +e
-"${FIREWALL_HELPER}" --check --subnet 10.0.0.0/24
+bash "${FIREWALL_HELPER}" --check --subnet 10.0.0.0/24
 WRONG_SUBNET_RESULT=$?
 set -e
 if [ "$WRONG_SUBNET_RESULT" -eq 0 ]; then
@@ -182,7 +182,7 @@ echo "PASS: Exact policy audit accurately detects subnet mismatch."
 # Test 4: Reconcile subnet from A to B
 # ------------------------------------------------------------------------------
 echo "==> Case 4: Reconciling subnet migration from 192.168.1.0/24 to 10.0.0.0/24..."
-"${FIREWALL_HELPER}" --apply --subnet 10.0.0.0/24 -y
+bash "${FIREWALL_HELPER}" --apply --subnet 10.0.0.0/24 -y
 
 # Verify old subnet 192.168.1.0/24 is gone
 if grep -q '192.168.1.0/24' "${RICH_RULES_FILE}"; then
@@ -205,7 +205,7 @@ echo "PASS: Subnet migration successfully reconciled old rules and preserved unr
 # Test 5: Removal and absence verification
 # ------------------------------------------------------------------------------
 echo "==> Case 5: Removing AndroGrid rules..."
-"${FIREWALL_HELPER}" --remove -y
+bash "${FIREWALL_HELPER}" --remove -y
 
 # Verify AndroGrid rules are gone
 if grep -E 'port=["'\'']?(50051|5353)["'\'']?' "${RICH_RULES_FILE}"; then
@@ -224,7 +224,7 @@ echo "PASS: Removal cleared AndroGrid rules and preserved unrelated rule."
 # ------------------------------------------------------------------------------
 echo "==> Case 6: Verifying removal failure detection when rules remain..."
 # Re-apply rules
-"${FIREWALL_HELPER}" --apply --subnet 10.0.0.0/24 -y
+bash "${FIREWALL_HELPER}" --apply --subnet 10.0.0.0/24 -y
 # Make firewall-cmd ignore remove commands so rules remain
 cat << 'FW_FAIL_EOF' > "${MOCK_BIN}/firewall-cmd"
 #!/usr/bin/env bash
@@ -246,7 +246,7 @@ exit 0
 FW_FAIL_EOF
 
 set +e
-"${FIREWALL_HELPER}" --remove -y
+bash "${FIREWALL_HELPER}" --remove -y
 REMOVE_FAIL_RESULT=$?
 set -e
 if [ "$REMOVE_FAIL_RESULT" -eq 0 ]; then
