@@ -265,10 +265,45 @@ format_firewalld_rich_rule() {
     printf 'rule family="ipv4" source address="%s" port port="%s" protocol="%s" accept' "$src" "$port" "$proto"
 }
 
+iptables_line_matches_record() {
+    local line="$1"
+    local src="$2"
+    local proto="$3"
+    local port="$4"
+    local comment="$5"
+
+    if [[ "$line" != "-A INPUT "* ]]; then
+        return 1
+    fi
+    if [[ ! "$line" =~ [[:space:]]-j[[:space:]]ACCEPT([[:space:]]|$) ]]; then
+        return 1
+    fi
+    if [[ ! "$line" =~ [[:space:]]-p[[:space:]]${proto}([[:space:]]|$) ]]; then
+        return 1
+    fi
+    if [[ ! "$line" =~ [[:space:]]--dport[[:space:]]${port}([[:space:]]|$) ]]; then
+        return 1
+    fi
+    if [[ "$line" != *" --comment \"${comment}\" "* ]] && [[ "$line" != *" --comment \"${comment}\"" ]]; then
+        return 1
+    fi
+    if [ "$src" != "-" ]; then
+        if [[ ! "$line" =~ [[:space:]]-s[[:space:]]${src}([[:space:]]|$) ]]; then
+            return 1
+        fi
+    else
+        if [[ "$line" == *" -s "* ]]; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Physical object query (independent of policy ordering).
 # Returns:
-#   0 = exact object exists
-#   1 = exact object confirmed absent
-#   2 = firewall query failed
+#   0 = exact object physically exists
+#   1 = exact object confirmed physically absent
+#   2 = firewall query failed or state unknown
 fw_object_exists_checked() {
     local rec="$1"
     local mgr scope zone kind src proto port tag
@@ -304,7 +339,8 @@ fw_object_exists_checked() {
                 return 2
             fi
             if printf "%s\n" "$status" | grep -qi "Status: inactive"; then
-                return 1
+                echo "Error: ufw is inactive; cannot establish physical rule presence" >&2
+                return 2
             fi
             if [ "$src" != "-" ]; then
                 if printf "%s\n" "$status" | grep -E "(^|[[:space:]])${port}/${proto}[[:space:]]+ALLOW[[:space:]]+IN[[:space:]]+${src}([[:space:]]|$)" >/dev/null 2>&1; then
@@ -318,6 +354,51 @@ fw_object_exists_checked() {
             return 1
             ;;
         iptables)
+            local spec comment line
+            if ! spec="$(iptables_read_spec)"; then
+                return 2
+            fi
+            comment="$(tag_to_comment "$tag")"
+            while IFS= read -r line; do
+                if iptables_line_matches_record "$line" "$src" "$proto" "$port" "$comment"; then
+                    return 0
+                fi
+            done <<< "$spec"
+            return 1
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+}
+
+# Effective policy query (includes chain ordering for iptables and active check for ufw).
+# Returns:
+#   0 = effective desired policy satisfied
+#   1 = desired policy missing or shadowed
+#   2 = firewall query failed
+fw_policy_effective_checked() {
+    local rec="$1"
+    local mgr scope zone kind src proto port tag
+    IFS=$'\t' read -r mgr scope zone kind src proto port tag <<< "$rec"
+
+    case "$mgr" in
+        firewalld)
+            fw_object_exists_checked "$rec"
+            return $?
+            ;;
+        ufw)
+            local status
+            if ! status="$(ufw_read_status)"; then
+                return 2
+            fi
+            if printf "%s\n" "$status" | grep -qi "Status: inactive"; then
+                return 1
+            fi
+            fw_object_exists_checked "$rec"
+            return $?
+            ;;
+        iptables)
             local spec comment
             if ! spec="$(iptables_read_spec)"; then
                 return 2
@@ -329,38 +410,12 @@ fw_object_exists_checked() {
             local line
             while IFS= read -r line; do
                 line_num=$((line_num + 1))
-                # Detect unconditional terminal DROP/REJECT on INPUT chain
                 if [ "$first_drop_line" -eq 0 ]; then
                     if [[ "$line" =~ ^-A[[:space:]]+INPUT[[:space:]]+-j[[:space:]]+(DROP|REJECT)$ ]]; then
                         first_drop_line="$line_num"
                     fi
                 fi
-                # Check exact rule tokens: -A INPUT, optional -s, -p proto, --dport port, --comment "...", -j ACCEPT
-                if [[ "$line" != "-A INPUT "* ]]; then
-                    continue
-                fi
-                if [[ "$line" != *" -j ACCEPT"* ]]; then
-                    continue
-                fi
-                if [[ "$line" != *" -p ${proto} "* ]]; then
-                    continue
-                fi
-                if [[ "$line" != *" --dport ${port} "* ]]; then
-                    continue
-                fi
-                if [[ "$line" != *" --comment \"${comment}\" "* ]]; then
-                    continue
-                fi
-                if [ "$src" != "-" ]; then
-                    if [[ "$line" != *" -s ${src} "* ]]; then
-                        continue
-                    fi
-                else
-                    if [[ "$line" == *" -s "* ]]; then
-                        continue
-                    fi
-                fi
-                if [ "$match_line" -eq 0 ]; then
+                if [ "$match_line" -eq 0 ] && iptables_line_matches_record "$line" "$src" "$proto" "$port" "$comment"; then
                     match_line="$line_num"
                 fi
             done <<< "$spec"
@@ -375,6 +430,42 @@ fw_object_exists_checked() {
         *)
             return 2
             ;;
+    esac
+}
+
+# Shared owned-object removal helper.
+# Returns:
+#   0 = confirmed physically absent
+#   1 = removal did not achieve physical absence
+#   2 = physical state cannot be established (query error)
+ensure_owned_absent() {
+    local rec="$1"
+    local state=0
+    fw_object_exists_checked "$rec" || state=$?
+
+    case "$state" in
+        1) return 0 ;;  # Already physically absent after a successful query.
+        2) return 2 ;;  # Unknown: preserve the receipt and do not mutate.
+        0) ;;
+        *) return 2 ;;
+    esac
+
+    local mutation_rc=0
+    fw_remove_record "$rec" || mutation_rc=$?
+
+    # A concurrent deletion or a command's non-zero response is not a
+    # reason to skip the definitive physical-state observation.
+    state=0
+    fw_object_exists_checked "$rec" || state=$?
+    case "$state" in
+        1) return 0 ;;
+        2) return 2 ;;
+        0)
+            [ "$mutation_rc" -eq 0 ] ||
+                echo "Error: Removal command failed for owned rule: $rec" >&2
+            return 1
+            ;;
+        *) return 2 ;;
     esac
 }
 
@@ -538,7 +629,7 @@ verify_desired_policy() {
     local rec rc
     for rec in "${DESIRED_RECORDS[@]}"; do
         rc=0
-        fw_object_exists_checked "$rec" || rc=$?
+        fw_policy_effective_checked "$rec" || rc=$?
         if [ "$rc" -eq 2 ]; then
             return 2
         elif [ "$rc" -ne 0 ]; then
@@ -728,19 +819,13 @@ main() {
                 if array_contains "$old_rec" "${DESIRED_RECORDS[@]}"; then
                     FINAL_OWNED+=("$old_rec")
                 else
-                    if ! fw_remove_record "$old_rec"; then
-                        echo "  [ERROR] Failed to remove obsolete owned rule: $old_rec" >&2
-                        FINAL_OWNED+=("$old_rec")
-                        remove_failed=1
-                        continue
-                    fi
                     rc=0
-                    fw_object_exists_checked "$old_rec" || rc=$?
+                    ensure_owned_absent "$old_rec" || rc=$?
                     if [ "$rc" -eq 2 ]; then
-                        FINAL_OWNED+=("$old_rec")
-                        write_receipt_atomic "${FINAL_OWNED[@]}"
-                        die "Query error while verifying removal of obsolete owned rule: $old_rec"
-                    elif [ "$rc" -eq 0 ]; then
+                        # Keep the last complete receipt. It includes every original owned
+                        # object and every creation intent persisted during Step 1.
+                        die "Query error while verifying removal of obsolete owned rule; complete receipt preserved: $old_rec"
+                    elif [ "$rc" -ne 0 ]; then
                         echo "  [ERROR] Obsolete owned rule still present after removal: $old_rec" >&2
                         FINAL_OWNED+=("$old_rec")
                         remove_failed=1
@@ -816,19 +901,13 @@ main() {
             local query_failed=0
             local rec rc
             for rec in "${OWNED_RECORDS[@]}"; do
-                if ! fw_remove_record "$rec"; then
-                    echo "  [ERROR] Failed to remove owned rule: $rec" >&2
-                    REMAINING_OWNED+=("$rec")
-                    remove_failed=1
-                    continue
-                fi
                 rc=0
-                fw_object_exists_checked "$rec" || rc=$?
+                ensure_owned_absent "$rec" || rc=$?
                 if [ "$rc" -eq 2 ]; then
                     echo "  [ERROR] Query failure while verifying absence of owned rule: $rec" >&2
                     REMAINING_OWNED+=("$rec")
                     query_failed=1
-                elif [ "$rc" -eq 0 ]; then
+                elif [ "$rc" -ne 0 ]; then
                     echo "  [ERROR] Owned rule still present after removal: $rec" >&2
                     REMAINING_OWNED+=("$rec")
                     remove_failed=1

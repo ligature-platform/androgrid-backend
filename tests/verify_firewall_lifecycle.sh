@@ -76,11 +76,78 @@ UFW_EOF
 
     cat << 'IPT_EOF' > "${MOCK_BIN}/iptables"
 #!/usr/bin/env bash
+set -euo pipefail
 STATE_DIR="$(dirname "$0")/../state"
+SPEC_FILE="${STATE_DIR}/iptables_spec"
+[ -f "$SPEC_FILE" ] || echo "-P INPUT ACCEPT" > "$SPEC_FILE"
+
 if [ "${1:-}" = "-S" ] && [ "${2:-}" = "INPUT" ]; then
-    cat "${STATE_DIR}/iptables_spec" 2>/dev/null || echo "-P INPUT ACCEPT"
+    del_count="$(cat "${STATE_DIR}/iptables_delete_count" 2>/dev/null || echo 0)"
+    if [ "${FAIL_IPTABLES_SPEC:-0}" = "1" ]; then
+        exit 1
+    fi
+    if [ -n "${FAIL_IPTABLES_SPEC_AFTER_DELETES:-}" ] && [ "$del_count" -ge "${FAIL_IPTABLES_SPEC_AFTER_DELETES}" ]; then
+        exit 1
+    fi
+    cat "$SPEC_FILE"
     exit 0
 fi
+
+# Format args into canonical -A INPUT ... line for -I INPUT 1 / -D INPUT
+if [ "${1:-}" = "-I" ] && [ "${2:-}" = "INPUT" ]; then
+    if [ "${FAIL_IPTABLES_ADD:-0}" = "1" ]; then
+        exit 1
+    fi
+    shift 3 # drop -I INPUT 1
+    line="-A INPUT"
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--comment" ] && [ "$#" -ge 2 ]; then
+            line="${line} --comment \"${2}\""
+            shift 2
+        else
+            line="${line} ${1}"
+            shift
+        fi
+    done
+    # Insert right after policy line (-P INPUT ...)
+    policy="$(head -n 1 "$SPEC_FILE")"
+    rest="$(tail -n +2 "$SPEC_FILE")"
+    {
+        printf "%s\n" "$policy"
+        printf "%s\n" "$line"
+        if [ -n "$rest" ]; then
+            printf "%s\n" "$rest"
+        fi
+    } > "${SPEC_FILE}.tmp"
+    mv "${SPEC_FILE}.tmp" "$SPEC_FILE"
+    exit 0
+fi
+
+if [ "${1:-}" = "-D" ] && [ "${2:-}" = "INPUT" ]; then
+    del_count="$(cat "${STATE_DIR}/iptables_delete_count" 2>/dev/null || echo 0)"
+    echo $((del_count + 1)) > "${STATE_DIR}/iptables_delete_count"
+    shift 2 # drop -D INPUT
+    line="-A INPUT"
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--comment" ] && [ "$#" -ge 2 ]; then
+            line="${line} --comment \"${2}\""
+            shift 2
+        else
+            line="${line} ${1}"
+            shift
+        fi
+    done
+    # Match exact rule; return non-zero if absent (matching real iptables -D behavior)
+    if ! grep -F -x -- "$line" "$SPEC_FILE" >/dev/null 2>&1; then
+        echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2
+        exit 1
+    fi
+    # Delete first matching occurrence
+    awk -v target="$line" '!deleted && $0 == target { deleted=1; next } { print }' "$SPEC_FILE" > "${SPEC_FILE}.tmp"
+    mv "${SPEC_FILE}.tmp" "$SPEC_FILE"
+    exit 0
+fi
+
 exit 0
 IPT_EOF
     chmod +x "${MOCK_BIN}/iptables"
@@ -130,7 +197,11 @@ case "$ACTION" in
         exit 0
         ;;
     list-rich-rules)
+        rem_count="$(cat "${STATE_DIR}/remove_rich_count" 2>/dev/null || echo 0)"
         if [ "${FAIL_LIST_RICH:-0}" = "1" ]; then
+            exit 1
+        fi
+        if [ -n "${FAIL_LIST_RICH_AFTER_REMOVES:-}" ] && [ "$rem_count" -ge "${FAIL_LIST_RICH_AFTER_REMOVES}" ]; then
             exit 1
         fi
         cat "$RICH_FILE"
@@ -150,6 +221,8 @@ case "$ACTION" in
         exit 0
         ;;
     remove-rich-rule)
+        rem_count="$(cat "${STATE_DIR}/remove_rich_count" 2>/dev/null || echo 0)"
+        echo $((rem_count + 1)) > "${STATE_DIR}/remove_rich_count"
         if [ "${FAIL_REMOVE_RICH:-0}" = "1" ]; then
             exit 1
         fi
@@ -186,11 +259,14 @@ reset_state() {
     echo "$mgr" > "${MOCK_STATE}/active_manager"
     echo "public" > "${MOCK_STATE}/default_zone"
     echo "0" > "${MOCK_STATE}/reload_count"
+    echo "0" > "${MOCK_STATE}/remove_rich_count"
+    echo "0" > "${MOCK_STATE}/iptables_delete_count"
+    echo "-P INPUT ACCEPT" > "${MOCK_STATE}/iptables_spec"
     touch "${MOCK_STATE}/public_runtime_rich" "${MOCK_STATE}/public_permanent_rich"
     touch "${MOCK_STATE}/public_runtime_ports" "${MOCK_STATE}/public_permanent_ports"
     touch "${MOCK_STATE}/work_runtime_rich" "${MOCK_STATE}/work_permanent_rich"
     touch "${MOCK_STATE}/work_runtime_ports" "${MOCK_STATE}/work_permanent_ports"
-    unset FAIL_LIST_RICH FAIL_LIST_PORTS FAIL_REMOVE_RICH NOOP_REMOVE_RICH FAIL_REMOVE_PORT || true
+    unset FAIL_LIST_RICH FAIL_LIST_RICH_AFTER_REMOVES FAIL_LIST_PORTS FAIL_REMOVE_RICH NOOP_REMOVE_RICH FAIL_REMOVE_PORT FAIL_IPTABLES_ADD FAIL_IPTABLES_SPEC FAIL_IPTABLES_SPEC_AFTER_DELETES || true
 }
 
 install_mocks
@@ -341,14 +417,18 @@ set -e
 [ "$rc_check" -eq 1 ] || { echo "FAIL: Expected exit 1 on query failure during check, got $rc_check" >&2; exit 1; }
 echo "$ERR_CHECK" | grep -q "Failed to query firewalld" || { echo "FAIL: Missing query error diagnostic on check: $ERR_CHECK" >&2; exit 1; }
 
-# Step 7c: Fail --list-rich-rules during --remove post-removal observation
+# Step 7c: Fail --list-rich-rules ONLY on post-removal observation (pre-query & delete succeed first)
+unset FAIL_LIST_RICH
+echo "0" > "${MOCK_STATE}/remove_rich_count"
+export FAIL_LIST_RICH_AFTER_REMOVES=1
 set +e
 ERR_REMOVE="$(run_helper --remove -y 2>&1)"
 rc_remove=$?
 set -e
-unset FAIL_LIST_RICH
+unset FAIL_LIST_RICH_AFTER_REMOVES
 
-[ "$rc_remove" -ne 0 ] || { echo "FAIL: Expected non-zero exit on query failure during remove!" >&2; exit 1; }
+[ "$rc_remove" -ne 0 ] || { echo "FAIL: Expected non-zero exit on post-delete query failure during remove!" >&2; exit 1; }
+[ "$(cat "${MOCK_STATE}/remove_rich_count")" -ge 1 ] || { echo "FAIL: Expected at least one delete before post-delete query failure!" >&2; exit 1; }
 echo "$ERR_REMOVE" | grep -q "Post-removal verification aborted due to firewall query error" || { echo "FAIL: Missing post-removal query error diagnostic: $ERR_REMOVE" >&2; exit 1; }
 if echo "$ERR_REMOVE" | grep -q "verified removed"; then
     echo "FAIL: Printed 'verified removed' despite query failure!" >&2
@@ -450,4 +530,173 @@ EOF
 run_helper --check --subnet 192.168.1.0/24 >/dev/null
 echo "PASS: Case 10"
 
-echo "=== All 10 Hardened Firewall Lifecycle Verification Tests PASSED ==="
+# ------------------------------------------------------------------------------
+# Case 11 (R01): Migration query error on first obsolete rule preserves complete 8-entry receipt
+# ------------------------------------------------------------------------------
+echo "==> Case 11 (R01): Migration query failure preserves all old and new ownership records..."
+reset_state firewalld
+UNRELATED_SSH='rule family="ipv4" source address="10.99.0.1" port port="22" protocol="tcp" accept'
+printf "%s\n" "$UNRELATED_SSH" > "${MOCK_STATE}/public_runtime_rich"
+printf "%s\n" "$UNRELATED_SSH" > "${MOCK_STATE}/public_permanent_rich"
+
+# Apply subnet A (4 entries: runtime + permanent for 50051 & 5353)
+run_helper --apply --subnet 192.168.1.0/24 -y >/dev/null
+[ "$(wc -l < "${RECEIPT_FILE_TEST}")" -eq 4 ] || { echo "FAIL: Expected 4 entries for subnet A" >&2; exit 1; }
+
+# Migrate to subnet B; let Step 1 adds + pre-delete query succeed, fail post-delete query on first obsolete A rule
+echo "0" > "${MOCK_STATE}/remove_rich_count"
+export FAIL_LIST_RICH_AFTER_REMOVES=1
+set +e
+ERR_MIG="$(run_helper --apply --subnet 10.0.0.0/24 -y 2>&1)"
+rc_mig=$?
+set -e
+unset FAIL_LIST_RICH_AFTER_REMOVES
+
+[ "$rc_mig" -ne 0 ] || { echo "FAIL: Expected non-zero exit on migration post-delete query failure!" >&2; exit 1; }
+echo "$ERR_MIG" | grep -q "complete receipt preserved" || { echo "FAIL: Missing complete-receipt diagnostic: $ERR_MIG" >&2; exit 1; }
+# Receipt must retain all 8 entries (4 old A + 4 newly created B)
+[ "$(wc -l < "${RECEIPT_FILE_TEST}")" -eq 8 ] || { echo "FAIL: Receipt truncated! Expected 8 entries, got $(wc -l < "${RECEIPT_FILE_TEST}")" >&2; exit 1; }
+[ "$(grep -c "192.168.1.0/24" "${RECEIPT_FILE_TEST}")" -eq 4 ] || { echo "FAIL: Missing old subnet A entries in preserved receipt!" >&2; exit 1; }
+[ "$(grep -c "10.0.0.0/24" "${RECEIPT_FILE_TEST}")" -eq 4 ] || { echo "FAIL: Missing new subnet B entries in preserved receipt!" >&2; exit 1; }
+
+# Restore queries, retry apply B -> reconciles all A entries (including the already-deleted first one), keeps all 4 B entries
+run_helper --apply --subnet 10.0.0.0/24 -y >/dev/null
+[ "$(wc -l < "${RECEIPT_FILE_TEST}")" -eq 4 ] || { echo "FAIL: Expected 4 B entries after retry reconciliation!" >&2; exit 1; }
+if grep -q "192.168.1.0/24" "${MOCK_STATE}/public_runtime_rich" "${MOCK_STATE}/public_permanent_rich" "${RECEIPT_FILE_TEST}"; then
+    echo "FAIL: Obsolete subnet A remained after retry!" >&2
+    exit 1
+fi
+run_helper --check --subnet 10.0.0.0/24 >/dev/null
+
+# Remove clears all 4 owned B rules and preserves unrelated SSH rule
+run_helper --remove -y >/dev/null
+[ ! -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Receipt should be cleared after final remove!" >&2; exit 1; }
+grep -F -x -- "$UNRELATED_SSH" "${MOCK_STATE}/public_runtime_rich" >/dev/null || { echo "FAIL: Unrelated rule lost!" >&2; exit 1; }
+grep -F -x -- "$UNRELATED_SSH" "${MOCK_STATE}/public_permanent_rich" >/dev/null || { echo "FAIL: Unrelated permanent rule lost!" >&2; exit 1; }
+echo "PASS: Case 11"
+
+# ------------------------------------------------------------------------------
+# Case 12 (R02): Already-absent stale receipt entry clears cleanly on stateful iptables
+# ------------------------------------------------------------------------------
+echo "==> Case 12 (R02): Stale receipt for already-absent iptables rule clears without failing delete..."
+reset_state iptables
+mkdir -p "${RECEIPT_DIR_TEST}"
+printf "iptables\tactive\t-\tiptables-accept\t10.0.0.0/24\ttcp\t50051\tgrpc\n" > "${RECEIPT_FILE_TEST}"
+run_helper --remove -y >/dev/null
+[ ! -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Stale receipt was not cleared!" >&2; exit 1; }
+[ "$(cat "${MOCK_STATE}/iptables_delete_count")" -eq 0 ] || { echo "FAIL: Should not invoke iptables -D for already-absent rule!" >&2; exit 1; }
+echo "PASS: Case 12"
+
+# ------------------------------------------------------------------------------
+# Case 13 (R02): Stateful iptables delete succeeds + post-delete query fails once -> retry clears absent entry
+# ------------------------------------------------------------------------------
+echo "==> Case 13 (R02): Stateful iptables post-delete query failure retained then cleared on retry..."
+reset_state iptables
+run_helper --apply --subnet 10.0.0.0/24 -y >/dev/null
+[ "$(wc -l < "${RECEIPT_FILE_TEST}")" -eq 2 ] || { echo "FAIL: Expected 2 iptables receipt entries!" >&2; exit 1; }
+
+echo "0" > "${MOCK_STATE}/iptables_delete_count"
+export FAIL_IPTABLES_SPEC_AFTER_DELETES=1
+set +e
+ERR_IPT="$(run_helper --remove -y 2>&1)"
+rc_ipt=$?
+set -e
+unset FAIL_IPTABLES_SPEC_AFTER_DELETES
+
+[ "$rc_ipt" -ne 0 ] || { echo "FAIL: Expected non-zero exit on iptables post-delete query failure!" >&2; exit 1; }
+[ "$(cat "${MOCK_STATE}/iptables_delete_count")" -eq 1 ] || { echo "FAIL: Expected exactly 1 delete before query failure!" >&2; exit 1; }
+if echo "$ERR_IPT" | grep -q "verified removed"; then
+    echo "FAIL: Printed 'verified removed' despite iptables query failure!" >&2
+    exit 1
+fi
+[ -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Receipt lost after iptables query failure!" >&2; exit 1; }
+
+# Retry: first rule is now physically absent (would fail iptables -D if called blindly), second rule deleted cleanly
+run_helper --remove -y >/dev/null
+[ ! -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Receipt not cleared on retry!" >&2; exit 1; }
+echo "PASS: Case 13"
+
+# ------------------------------------------------------------------------------
+# Case 14 (R02): Creation intent persisted + add fails -> later remove clears stale intent
+# ------------------------------------------------------------------------------
+echo "==> Case 14 (R02): Failed add leaves recoverable intent; later remove clears confirmed-absent intent..."
+reset_state iptables
+export FAIL_IPTABLES_ADD=1
+set +e
+run_helper --apply --subnet 10.0.0.0/24 -y >/dev/null 2>&1
+rc_add_fail=$?
+set -e
+unset FAIL_IPTABLES_ADD
+
+[ "$rc_add_fail" -ne 0 ] || { echo "FAIL: Expected non-zero exit on iptables add failure!" >&2; exit 1; }
+[ -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Expected persisted creation intent in receipt!" >&2; exit 1; }
+
+# Later remove confirms physical absence and clears the stale creation intent
+run_helper --remove -y >/dev/null
+[ ! -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Stale creation intent not cleared by remove!" >&2; exit 1; }
+echo "PASS: Case 14"
+
+# ------------------------------------------------------------------------------
+# Case 15 (R02): Shadowed physical iptables rule is physically present but fails policy audit
+# ------------------------------------------------------------------------------
+echo "==> Case 15 (R02): Shadowed iptables rule behind terminal DROP is physically present, fails policy audit, not claimed..."
+reset_state iptables
+cat << 'EOF' > "${MOCK_STATE}/iptables_spec"
+-P INPUT ACCEPT
+-A INPUT -j DROP
+-A INPUT -s 192.168.1.0/24 -p tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT
+EOF
+
+# Direct physical presence check must return 0 (present)
+(
+    # shellcheck source=../deploy/setup-firewall.sh
+    source "${FIREWALL_HELPER}"
+    rec="$(printf "iptables\tactive\t-\tiptables-accept\t192.168.1.0/24\ttcp\t50051\tgrpc")"
+    fw_object_exists_checked "$rec"
+) || { echo "FAIL: Physical query treated shadowed iptables rule as absent!" >&2; exit 1; }
+
+# Effective policy audit must FAIL (exit 2)
+set +e
+run_helper --check --subnet 192.168.1.0/24 >/dev/null
+rc_shadow_check=$?
+set -e
+[ "$rc_shadow_check" -eq 2 ] || { echo "FAIL: Effective policy audit passed despite terminal DROP shadowing!" >&2; exit 1; }
+
+# Apply must NOT claim the pre-existing shadowed 50051 rule in the receipt (post-apply audit fails because shadowed)
+set +e
+run_helper --apply --subnet 192.168.1.0/24 -y >/dev/null 2>&1
+rc_shadow_apply=$?
+set -e
+[ "$rc_shadow_apply" -ne 0 ] || { echo "FAIL: Post-apply audit should fail when pre-existing 50051 is shadowed!" >&2; exit 1; }
+if [ -f "${RECEIPT_FILE_TEST}" ] && grep -q "50051" "${RECEIPT_FILE_TEST}"; then
+    echo "FAIL: Apply claimed ownership of pre-existing shadowed 50051 rule!" >&2
+    exit 1
+fi
+echo "PASS: Case 15"
+
+# ------------------------------------------------------------------------------
+# Case 16 (R02): Pre-mutation query failure returns non-zero, retains receipt, performs zero deletes
+# ------------------------------------------------------------------------------
+echo "==> Case 16 (R02): Pre-mutation query failure retains receipt and performs zero delete calls..."
+reset_state firewalld
+run_helper --apply --subnet 10.0.0.0/24 -y >/dev/null
+echo "0" > "${MOCK_STATE}/remove_rich_count"
+
+export FAIL_LIST_RICH=1
+set +e
+ERR_PRE="$(run_helper --remove -y 2>&1)"
+rc_pre=$?
+set -e
+unset FAIL_LIST_RICH
+
+[ "$rc_pre" -ne 0 ] || { echo "FAIL: Expected non-zero exit on pre-mutation query failure!" >&2; exit 1; }
+[ "$(cat "${MOCK_STATE}/remove_rich_count")" -eq 0 ] || { echo "FAIL: Delete was invoked despite pre-mutation query failure!" >&2; exit 1; }
+if echo "$ERR_PRE" | grep -q "verified removed"; then
+    echo "FAIL: Printed 'verified removed' despite pre-mutation query failure!" >&2
+    exit 1
+fi
+[ -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Receipt lost on pre-mutation query failure!" >&2; exit 1; }
+[ "$(wc -l < "${RECEIPT_FILE_TEST}")" -eq 4 ] || { echo "FAIL: Expected all 4 receipt entries retained!" >&2; exit 1; }
+echo "PASS: Case 16"
+
+echo "=== All 16 Hardened Firewall Lifecycle Verification Tests PASSED ==="
