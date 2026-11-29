@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Hermetic test suite for deploy/setup-firewall.sh
-# Verifies receipt-based ownership, firewalld rich-rule formats, subnet migration,
-# unrelated rule preservation (including drop rules), query failure propagation,
-# and removal verification failure paths.
+# Verifies structured receipt ownership, pre-existing rule preservation,
+# runtime/permanent firewalld scope isolation (no global reload), changed-zone
+# reconciliation, failed-removal receipt retention and retry, query-error propagation,
+# CIDR input validation, symlink rejection, and ufw/iptables policy audits.
 #
 # Traces to: [REQ-OP-001], [INV-001], [INV-002], [NFR-SEC-001], Gate L-02
 
@@ -19,99 +20,35 @@ MOCK_BIN="${TEST_TMP}/bin"
 MOCK_STATE="${TEST_TMP}/state"
 mkdir -p "${MOCK_BIN}" "${MOCK_STATE}"
 
-# Create mock firewalld state files
-RICH_RULES_FILE="${MOCK_STATE}/rich_rules"
-PORTS_FILE="${MOCK_STATE}/ports"
-RECEIPT_FILE="${MOCK_STATE}/owned-rules.tsv"
-FAIL_FLAG="${MOCK_STATE}/simulate_fail"
-touch "${RICH_RULES_FILE}" "${PORTS_FILE}"
+RECEIPT_DIR_TEST="${MOCK_STATE}/firewall"
+RECEIPT_FILE_TEST="${RECEIPT_DIR_TEST}/owned-rules.tsv"
 
-export ANDROGRID_FIREWALL_RECEIPT="${RECEIPT_FILE}"
+# Isolated test entrypoint that sources the helper and binds state to TEST_TMP
+# while executing the exact same safety validation contract (no env override in helper).
+run_helper() {
+    (
+        # shellcheck source=../deploy/setup-firewall.sh
+        source "${FIREWALL_HELPER}"
+        RECEIPT_DIR="${RECEIPT_DIR_TEST}"
+        RECEIPT_FILE="${RECEIPT_FILE_TEST}"
+        LOCK_DIR="${RECEIPT_DIR_TEST}/.lock"
+        main "$@"
+    )
+}
 
-# Mock systemctl
-cat << "SYS_EOF" > "${MOCK_BIN}/systemctl"
+install_mocks() {
+    cat << 'SYS_EOF' > "${MOCK_BIN}/systemctl"
 #!/usr/bin/env bash
-if [ "$1" = "is-active" ] && [ "$3" = "firewalld" ]; then
+STATE_DIR="$(dirname "$0")/../state"
+ACTIVE_MGR="$(cat "${STATE_DIR}/active_manager" 2>/dev/null || echo firewalld)"
+if [ "$1" = "is-active" ] && [ "$3" = "$ACTIVE_MGR" ]; then
     exit 0
 fi
 exit 1
 SYS_EOF
-chmod +x "${MOCK_BIN}/systemctl"
+    chmod +x "${MOCK_BIN}/systemctl"
 
-# Mock firewall-cmd
-cat << 'FW_EOF' > "${MOCK_BIN}/firewall-cmd"
-#!/usr/bin/env bash
-set -euo pipefail
-
-STATE_DIR="$(dirname "$0")/../state"
-RICH_RULES="${STATE_DIR}/rich_rules"
-PORTS="${STATE_DIR}/ports"
-FAIL_FLAG="${STATE_DIR}/simulate_fail"
-
-if [ -f "$FAIL_FLAG" ] || [ "${MOCK_FIREWALL_FAIL_QUERY:-0}" = "1" ]; then
-    exit 1
-fi
-
-case "${1:-}" in
-    --get-default-zone)
-        echo "public"
-        exit 0
-        ;;
-    --reload)
-        exit 0
-        ;;
-esac
-
-# Check for --zone=... --list-ports or --list-rich-rules
-for arg in "$@"; do
-    case "$arg" in
-        --list-ports)
-            if [ -f "$PORTS" ]; then
-                cat "$PORTS"
-            fi
-            exit 0
-            ;;
-        --list-rich-rules)
-            if [ -f "$RICH_RULES" ]; then
-                cat "$RICH_RULES"
-            fi
-            exit 0
-            ;;
-        --add-port=*)
-            port="${arg#*=}"
-            echo "$port" >> "$PORTS"
-            exit 0
-            ;;
-        --remove-port=*)
-            port="${arg#*=}"
-            if [ -f "$PORTS" ]; then
-                grep -v -F -x "$port" "$PORTS" > "${PORTS}.tmp" || true
-                mv "${PORTS}.tmp" "$PORTS"
-            fi
-            exit 0
-            ;;
-        --add-rich-rule=*)
-            rule="${arg#*=}"
-            echo "$rule" >> "$RICH_RULES"
-            exit 0
-            ;;
-        --remove-rich-rule=*)
-            rule="${arg#*=}"
-            if [ -f "$RICH_RULES" ]; then
-                grep -v -F -x "$rule" "$RICH_RULES" > "${RICH_RULES}.tmp" || true
-                mv "${RICH_RULES}.tmp" "$RICH_RULES"
-            fi
-            exit 0
-            ;;
-    esac
-done
-
-exit 0
-FW_EOF
-chmod +x "${MOCK_BIN}/firewall-cmd"
-
-# Mock id
-cat << "ID_EOF" > "${MOCK_BIN}/id"
+    cat << 'ID_EOF' > "${MOCK_BIN}/id"
 #!/usr/bin/env bash
 if [ "$1" = "-u" ]; then
     echo "0"
@@ -119,208 +56,398 @@ if [ "$1" = "-u" ]; then
 fi
 exec /usr/bin/id "$@"
 ID_EOF
-chmod +x "${MOCK_BIN}/id"
+    chmod +x "${MOCK_BIN}/id"
 
-export PATH="${MOCK_BIN}:${PATH}"
-
-echo "=== Running Firewall Lifecycle Verification ==="
-
-# ------------------------------------------------------------------------------
-# Test 1: Fresh audit check reports missing rules
-# ------------------------------------------------------------------------------
-echo "==> Case 1: Checking missing rules on clean state..."
-set +e
-bash "${FIREWALL_HELPER}" --check
-CHECK_RESULT=$?
-set -e
-if [ "$CHECK_RESULT" -eq 0 ]; then
-    echo "FAIL: Expected check to fail on clean state, but got 0" >&2
-    exit 1
-fi
-echo "PASS: Clean check correctly reported missing rules."
-
-# ------------------------------------------------------------------------------
-# Test 2: Apply scoped rules, verify receipt, and test unrelated rule preservation
-# ------------------------------------------------------------------------------
-echo "==> Case 2: Applying subnet-scoped rules and verifying unrelated rule preservation..."
-# Add unrelated rules: an unrelated SSH port, an unrelated port 53530, and an unrelated DROP rule on 50051
-echo 'rule family="ipv4" source address="10.99.0.1" port port="22" protocol="tcp" accept' > "${RICH_RULES_FILE}"
-echo 'rule family="ipv4" source address="10.88.0.1" port port="50051" protocol="tcp" drop' >> "${RICH_RULES_FILE}"
-echo "22/tcp" > "${PORTS_FILE}"
-echo "53530/udp" >> "${PORTS_FILE}"
-
-bash "${FIREWALL_HELPER}" --apply --subnet 192.168.1.0/24 -y
-
-# Verify receipt was created and has 2 rules
-if [ ! -f "${RECEIPT_FILE}" ]; then
-    echo "FAIL: Expected receipt file ${RECEIPT_FILE} to exist!" >&2
-    exit 1
-fi
-RECEIPT_LINES="$(wc -l < "${RECEIPT_FILE}")"
-if [ "$RECEIPT_LINES" -ne 2 ]; then
-    echo "FAIL: Expected 2 rules in receipt, got $RECEIPT_LINES" >&2
-    exit 1
-fi
-
-# Verify unrelated rules preserved
-if ! grep -q 'port="22"' "${RICH_RULES_FILE}"; then
-    echo "FAIL: Unrelated rich rule 22 was unexpectedly purged!" >&2
-    exit 1
-fi
-if ! grep -q 'drop' "${RICH_RULES_FILE}"; then
-    echo "FAIL: Unrelated DROP rule on 50051 was unexpectedly purged!" >&2
-    exit 1
-fi
-if ! grep -q '22/tcp' "${PORTS_FILE}"; then
-    echo "FAIL: Unrelated port 22 was unexpectedly purged!" >&2
-    exit 1
-fi
-if ! grep -q '53530/udp' "${PORTS_FILE}"; then
-    echo "FAIL: Unrelated port 53530/udp was unexpectedly purged!" >&2
-    exit 1
-fi
-
-# Verify newly applied AndroGrid rules exist
-if ! grep -q 'source address="192.168.1.0/24"' "${RICH_RULES_FILE}"; then
-    echo "FAIL: Scoped 192.168.1.0/24 rule was not added!" >&2
-    exit 1
-fi
-echo "PASS: Scoped rules applied; receipt created; unrelated rules preserved."
-
-# ------------------------------------------------------------------------------
-# Test 3: Audit check with exact subnet matching
-# ------------------------------------------------------------------------------
-echo "==> Case 3: Verifying exact policy check..."
-bash "${FIREWALL_HELPER}" --check --subnet 192.168.1.0/24
-
-set +e
-bash "${FIREWALL_HELPER}" --check --subnet 10.0.0.0/24
-WRONG_SUBNET_RESULT=$?
-set -e
-if [ "$WRONG_SUBNET_RESULT" -eq 0 ]; then
-    echo "FAIL: Check passed for 10.0.0.0/24 when only 192.168.1.0/24 was configured!" >&2
-    exit 1
-fi
-echo "PASS: Exact policy audit accurately detects subnet mismatch."
-
-# ------------------------------------------------------------------------------
-# Test 4: Reconcile subnet from A to B via receipt
-# ------------------------------------------------------------------------------
-echo "==> Case 4: Reconciling subnet migration from 192.168.1.0/24 to 10.0.0.0/24..."
-bash "${FIREWALL_HELPER}" --apply --subnet 10.0.0.0/24 -y
-
-# Verify old subnet 192.168.1.0/24 is gone
-if grep -q '192.168.1.0/24' "${RICH_RULES_FILE}"; then
-    echo "FAIL: Old subnet rule 192.168.1.0/24 was not purged during migration!" >&2
-    exit 1
-fi
-# Verify new subnet 10.0.0.0/24 is present
-if ! grep -q 'source address="10.0.0.0/24"' "${RICH_RULES_FILE}"; then
-    echo "FAIL: New subnet rule 10.0.0.0/24 was not applied!" >&2
-    exit 1
-fi
-# Verify receipt updated to new subnet
-if grep -q '192.168.1.0/24' "${RECEIPT_FILE}"; then
-    echo "FAIL: Receipt still contains old subnet 192.168.1.0/24!" >&2
-    exit 1
-fi
-if ! grep -q '10.0.0.0/24' "${RECEIPT_FILE}"; then
-    echo "FAIL: Receipt does not contain new subnet 10.0.0.0/24!" >&2
-    exit 1
-fi
-# Verify unrelated rule still intact
-if ! grep -q 'port="22"' "${RICH_RULES_FILE}"; then
-    echo "FAIL: Unrelated rule removed during subnet migration!" >&2
-    exit 1
-fi
-if ! grep -q 'drop' "${RICH_RULES_FILE}"; then
-    echo "FAIL: Unrelated DROP rule removed during subnet migration!" >&2
-    exit 1
-fi
-echo "PASS: Subnet migration successfully reconciled old rules and preserved unrelated rules."
-
-# ------------------------------------------------------------------------------
-# Test 5: Removal, absence verification, and receipt cleanup
-# ------------------------------------------------------------------------------
-echo "==> Case 5: Removing AndroGrid rules..."
-bash "${FIREWALL_HELPER}" --remove -y
-
-# Verify receipt file was removed
-if [ -f "${RECEIPT_FILE}" ]; then
-    echo "FAIL: Receipt file still exists after remove!" >&2
-    exit 1
-fi
-
-# Verify AndroGrid rules are gone
-if grep -E 'port port=["'\'']?(50051|5353)["'\'']?' "${RICH_RULES_FILE}" | grep 'accept'; then
-    echo "FAIL: Rich rules still contain 50051 or 5353 accept after remove!" >&2
-    exit 1
-fi
-# Verify unrelated rules are STILL intact
-if ! grep -q 'port="22"' "${RICH_RULES_FILE}"; then
-    echo "FAIL: Unrelated rule removed during remove!" >&2
-    exit 1
-fi
-if ! grep -q 'drop' "${RICH_RULES_FILE}"; then
-    echo "FAIL: Unrelated drop rule removed during remove!" >&2
-    exit 1
-fi
-if ! grep -q '53530/udp' "${PORTS_FILE}"; then
-    echo "FAIL: Unrelated port 53530/udp removed during remove!" >&2
-    exit 1
-fi
-echo "PASS: Removal cleared AndroGrid rules, removed receipt, and preserved unrelated rules."
-
-# ------------------------------------------------------------------------------
-# Test 6: Removal failure detection (truthful reporting)
-# ------------------------------------------------------------------------------
-echo "==> Case 6: Verifying removal failure detection when rules remain..."
-# Re-apply rules
-bash "${FIREWALL_HELPER}" --apply --subnet 10.0.0.0/24 -y
-# Make firewall-cmd ignore remove commands so rules remain
-cat << 'FW_FAIL_EOF' > "${MOCK_BIN}/firewall-cmd"
+    cat << 'UFW_EOF' > "${MOCK_BIN}/ufw"
 #!/usr/bin/env bash
-case "${1:-}" in
-    --get-default-zone) echo "public"; exit 0 ;;
-    --reload) exit 0 ;;
-esac
+STATE_DIR="$(dirname "$0")/../state"
+ACTIVE_MGR="$(cat "${STATE_DIR}/active_manager" 2>/dev/null || echo firewalld)"
+if [ "$ACTIVE_MGR" != "ufw" ]; then
+    echo "Status: inactive"
+    exit 0
+fi
+if [ "${1:-}" = "status" ]; then
+    cat "${STATE_DIR}/ufw_status" 2>/dev/null || echo "Status: active"
+    exit 0
+fi
+exit 0
+UFW_EOF
+    chmod +x "${MOCK_BIN}/ufw"
+
+    cat << 'IPT_EOF' > "${MOCK_BIN}/iptables"
+#!/usr/bin/env bash
+STATE_DIR="$(dirname "$0")/../state"
+if [ "${1:-}" = "-S" ] && [ "${2:-}" = "INPUT" ]; then
+    cat "${STATE_DIR}/iptables_spec" 2>/dev/null || echo "-P INPUT ACCEPT"
+    exit 0
+fi
+exit 0
+IPT_EOF
+    chmod +x "${MOCK_BIN}/iptables"
+
+    cat << 'FW_EOF' > "${MOCK_BIN}/firewall-cmd"
+#!/usr/bin/env bash
+set -euo pipefail
+
+STATE_DIR="$(dirname "$0")/../state"
+SCOPE="runtime"
+ZONE="$(cat "${STATE_DIR}/default_zone" 2>/dev/null || echo public)"
+ACTION=""
+VALUE=""
+
 for arg in "$@"; do
     case "$arg" in
-        --list-rich-rules)
-            echo 'rule family="ipv4" source address="10.0.0.0/24" port port="50051" protocol="tcp" accept'
-            exit 0
-            ;;
-        --list-ports) exit 0 ;;
-        --remove-rich-rule=*) exit 0 ;; # Pretend success but don't delete
+        --permanent) SCOPE="permanent" ;;
+        --zone=*) ZONE="${arg#*=}" ;;
+        --get-default-zone) ACTION="get-default-zone" ;;
+        --reload) ACTION="reload" ;;
+        --list-ports) ACTION="list-ports" ;;
+        --list-rich-rules) ACTION="list-rich-rules" ;;
+        --add-port=*) ACTION="add-port"; VALUE="${arg#*=}" ;;
+        --remove-port=*) ACTION="remove-port"; VALUE="${arg#*=}" ;;
+        --add-rich-rule=*) ACTION="add-rich-rule"; VALUE="${arg#*=}" ;;
+        --remove-rich-rule=*) ACTION="remove-rich-rule"; VALUE="${arg#*=}" ;;
     esac
 done
+
+RICH_FILE="${STATE_DIR}/${ZONE}_${SCOPE}_rich"
+PORTS_FILE="${STATE_DIR}/${ZONE}_${SCOPE}_ports"
+touch "$RICH_FILE" "$PORTS_FILE"
+
+case "$ACTION" in
+    get-default-zone)
+        cat "${STATE_DIR}/default_zone"
+        exit 0
+        ;;
+    reload)
+        count="$(cat "${STATE_DIR}/reload_count" 2>/dev/null || echo 0)"
+        echo $((count + 1)) > "${STATE_DIR}/reload_count"
+        # Simulate firewalld reload wiping runtime-only rules
+        for z in public work; do
+            cp -f "${STATE_DIR}/${z}_permanent_rich" "${STATE_DIR}/${z}_runtime_rich" 2>/dev/null || true
+            cp -f "${STATE_DIR}/${z}_permanent_ports" "${STATE_DIR}/${z}_runtime_ports" 2>/dev/null || true
+        done
+        exit 0
+        ;;
+    list-rich-rules)
+        if [ "${FAIL_LIST_RICH:-0}" = "1" ]; then
+            exit 1
+        fi
+        cat "$RICH_FILE"
+        exit 0
+        ;;
+    list-ports)
+        if [ "${FAIL_LIST_PORTS:-0}" = "1" ]; then
+            exit 1
+        fi
+        cat "$PORTS_FILE"
+        exit 0
+        ;;
+    add-rich-rule)
+        if ! grep -F -x -- "$VALUE" "$RICH_FILE" >/dev/null 2>&1; then
+            printf "%s\n" "$VALUE" >> "$RICH_FILE"
+        fi
+        exit 0
+        ;;
+    remove-rich-rule)
+        if [ "${FAIL_REMOVE_RICH:-0}" = "1" ]; then
+            exit 1
+        fi
+        if [ "${NOOP_REMOVE_RICH:-0}" = "1" ]; then
+            exit 0
+        fi
+        grep -v -F -x -- "$VALUE" "$RICH_FILE" > "${RICH_FILE}.tmp" || true
+        mv "${RICH_FILE}.tmp" "$RICH_FILE"
+        exit 0
+        ;;
+    add-port)
+        if ! grep -F -x -- "$VALUE" "$PORTS_FILE" >/dev/null 2>&1; then
+            printf "%s\n" "$VALUE" >> "$PORTS_FILE"
+        fi
+        exit 0
+        ;;
+    remove-port)
+        if [ "${FAIL_REMOVE_PORT:-0}" = "1" ]; then
+            exit 1
+        fi
+        grep -v -F -x -- "$VALUE" "$PORTS_FILE" > "${PORTS_FILE}.tmp" || true
+        mv "${PORTS_FILE}.tmp" "$PORTS_FILE"
+        exit 0
+        ;;
+esac
 exit 0
-FW_FAIL_EOF
+FW_EOF
+    chmod +x "${MOCK_BIN}/firewall-cmd"
+}
 
-set +e
-bash "${FIREWALL_HELPER}" --remove -y
-REMOVE_FAIL_RESULT=$?
-set -e
-if [ "$REMOVE_FAIL_RESULT" -eq 0 ]; then
-    echo "FAIL: Expected remove to exit with error when rules remained, but got 0!" >&2
-    exit 1
-fi
-echo "PASS: Removal failure correctly detected and returned non-zero exit code."
+reset_state() {
+    local mgr="${1:-firewalld}"
+    rm -rf "${MOCK_STATE:?}"/*
+    echo "$mgr" > "${MOCK_STATE}/active_manager"
+    echo "public" > "${MOCK_STATE}/default_zone"
+    echo "0" > "${MOCK_STATE}/reload_count"
+    touch "${MOCK_STATE}/public_runtime_rich" "${MOCK_STATE}/public_permanent_rich"
+    touch "${MOCK_STATE}/public_runtime_ports" "${MOCK_STATE}/public_permanent_ports"
+    touch "${MOCK_STATE}/work_runtime_rich" "${MOCK_STATE}/work_permanent_rich"
+    touch "${MOCK_STATE}/work_runtime_ports" "${MOCK_STATE}/work_permanent_ports"
+    unset FAIL_LIST_RICH FAIL_LIST_PORTS FAIL_REMOVE_RICH NOOP_REMOVE_RICH FAIL_REMOVE_PORT || true
+}
+
+install_mocks
+export PATH="${MOCK_BIN}:${PATH}"
+
+echo "=== Running Hardened Firewall Lifecycle Verification ==="
 
 # ------------------------------------------------------------------------------
-# Test 7: Query failure detection (fail immediately on firewall-cmd errors)
+# Case 1: Fresh audit check reports missing rules
 # ------------------------------------------------------------------------------
-echo "==> Case 7: Verifying query failure detection..."
-export MOCK_FIREWALL_FAIL_QUERY=1
+echo "==> Case 1: Clean state check reports missing rules..."
+reset_state firewalld
 set +e
-bash "${FIREWALL_HELPER}" --check
-QUERY_FAIL_RESULT=$?
+run_helper --check >/dev/null
+rc=$?
 set -e
-unset MOCK_FIREWALL_FAIL_QUERY
-if [ "$QUERY_FAIL_RESULT" -eq 0 ]; then
-    echo "FAIL: Expected check to fail when queries fail, but got 0!" >&2
+[ "$rc" -eq 2 ] || { echo "FAIL: Expected exit 2 on clean state, got $rc" >&2; exit 1; }
+echo "PASS: Case 1"
+
+# ------------------------------------------------------------------------------
+# Case 2: Pre-existing identical rule, unrelated ACCEPT 50051/53530, runtime-only rule
+# ------------------------------------------------------------------------------
+echo "==> Case 2: Pre-existing unowned rules, unrelated ACCEPT 50051/53530, and runtime-only rule preservation..."
+reset_state firewalld
+PREEXISTING_50051='rule family="ipv4" source address="192.168.1.0/24" port port="50051" protocol="tcp" accept'
+UNRELATED_ACCEPT_50051='rule family="ipv4" source address="10.77.0.5" port port="50051" protocol="tcp" accept'
+UNRELATED_ACCEPT_53530='rule family="ipv4" source address="10.77.0.5" port port="53530" protocol="udp" accept'
+UNRELATED_DROP_50051='rule family="ipv4" source address="10.88.0.1" port port="50051" protocol="tcp" drop'
+RUNTIME_ONLY_8443='rule family="ipv4" source address="10.99.0.1" port port="8443" protocol="tcp" accept'
+
+printf "%s\n%s\n%s\n%s\n%s\n" \
+    "$PREEXISTING_50051" "$UNRELATED_ACCEPT_50051" "$UNRELATED_ACCEPT_53530" "$UNRELATED_DROP_50051" "$RUNTIME_ONLY_8443" \
+    > "${MOCK_STATE}/public_runtime_rich"
+printf "%s\n%s\n%s\n%s\n" \
+    "$PREEXISTING_50051" "$UNRELATED_ACCEPT_50051" "$UNRELATED_ACCEPT_53530" "$UNRELATED_DROP_50051" \
+    > "${MOCK_STATE}/public_permanent_rich"
+
+run_helper --apply --subnet 192.168.1.0/24 -y >/dev/null
+
+# Verify global --reload was NEVER called and runtime-only rule survived
+[ "$(cat "${MOCK_STATE}/reload_count")" -eq 0 ] || { echo "FAIL: Global firewall-cmd --reload was called!" >&2; exit 1; }
+grep -F -x -- "$RUNTIME_ONLY_8443" "${MOCK_STATE}/public_runtime_rich" >/dev/null || { echo "FAIL: Runtime-only rule lost!" >&2; exit 1; }
+
+# Verify receipt has ONLY 2 entries (5353/udp runtime & permanent), NOT pre-existing 50051/tcp
+RECEIPT_LINES="$(wc -l < "${RECEIPT_FILE_TEST}")"
+[ "$RECEIPT_LINES" -eq 2 ] || { echo "FAIL: Expected 2 owned entries (pre-existing 50051 must not be claimed), got $RECEIPT_LINES" >&2; exit 1; }
+if grep -q "50051" "${RECEIPT_FILE_TEST}"; then
+    echo "FAIL: Pre-existing 50051 rule was wrongly claimed in receipt!" >&2
     exit 1
 fi
-echo "PASS: Query failure correctly halted execution with non-zero exit code."
 
-echo "=== All Firewall Lifecycle Verification Tests PASSED ==="
+# Remove owned rules and verify pre-existing + unrelated rules ALL survive
+run_helper --remove -y >/dev/null
+[ ! -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Receipt should be deleted after clean removal!" >&2; exit 1; }
+for expected in "$PREEXISTING_50051" "$UNRELATED_ACCEPT_50051" "$UNRELATED_ACCEPT_53530" "$UNRELATED_DROP_50051" "$RUNTIME_ONLY_8443"; do
+    grep -F -x -- "$expected" "${MOCK_STATE}/public_runtime_rich" >/dev/null || { echo "FAIL: Preserved rule missing after remove: $expected" >&2; exit 1; }
+done
+echo "PASS: Case 2"
+
+# ------------------------------------------------------------------------------
+# Case 3: No-receipt remove performs zero port sweep
+# ------------------------------------------------------------------------------
+echo "==> Case 3: No-receipt remove leaves all unowned rules untouched..."
+reset_state firewalld
+printf "%s\n%s\n" "$UNRELATED_ACCEPT_50051" "$UNRELATED_ACCEPT_53530" > "${MOCK_STATE}/public_runtime_rich"
+printf "%s\n%s\n" "$UNRELATED_ACCEPT_50051" "$UNRELATED_ACCEPT_53530" > "${MOCK_STATE}/public_permanent_rich"
+printf "50051/tcp\n5353/udp\n" > "${MOCK_STATE}/public_runtime_ports"
+printf "50051/tcp\n5353/udp\n" > "${MOCK_STATE}/public_permanent_ports"
+
+OUT="$(run_helper --remove -y)"
+echo "$OUT" | grep -q "No owned firewall rules recorded" || { echo "FAIL: Missing no-receipt notice" >&2; exit 1; }
+grep -F -x -- "$UNRELATED_ACCEPT_50051" "${MOCK_STATE}/public_permanent_rich" >/dev/null || { echo "FAIL: Unowned 50051 deleted without receipt!" >&2; exit 1; }
+grep -F -x -- "$UNRELATED_ACCEPT_53530" "${MOCK_STATE}/public_permanent_rich" >/dev/null || { echo "FAIL: Unowned 53530 deleted without receipt!" >&2; exit 1; }
+grep -F -x -- "50051/tcp" "${MOCK_STATE}/public_permanent_ports" >/dev/null || { echo "FAIL: Unowned port 50051/tcp deleted without receipt!" >&2; exit 1; }
+echo "PASS: Case 3"
+
+# ------------------------------------------------------------------------------
+# Case 4: Subnet migration (A -> B) reconciles both runtime and permanent
+# ------------------------------------------------------------------------------
+echo "==> Case 4: Subnet migration A -> B across runtime and permanent scopes..."
+reset_state firewalld
+run_helper --apply --subnet 192.168.1.0/24 -y >/dev/null
+run_helper --check --subnet 192.168.1.0/24 >/dev/null
+
+run_helper --apply --subnet 10.0.0.0/24 -y >/dev/null
+run_helper --check --subnet 10.0.0.0/24 >/dev/null
+
+if grep -q "192.168.1.0/24" "${MOCK_STATE}/public_runtime_rich" "${MOCK_STATE}/public_permanent_rich" "${RECEIPT_FILE_TEST}"; then
+    echo "FAIL: Old subnet 192.168.1.0/24 still present after migration!" >&2
+    exit 1
+fi
+echo "PASS: Case 4"
+
+# ------------------------------------------------------------------------------
+# Case 5: Changed default zone does not strand previously owned rules
+# ------------------------------------------------------------------------------
+echo "==> Case 5: Changed default zone removes previously owned rules from stored zone..."
+reset_state firewalld
+run_helper --apply --subnet 10.0.0.0/24 -y >/dev/null
+# Change default zone to 'work'
+echo "work" > "${MOCK_STATE}/default_zone"
+run_helper --remove -y >/dev/null
+
+if grep -q "10.0.0.0/24" "${MOCK_STATE}/public_runtime_rich" "${MOCK_STATE}/public_permanent_rich"; then
+    echo "FAIL: Previously owned rules in 'public' were stranded when default zone changed to 'work'!" >&2
+    exit 1
+fi
+echo "PASS: Case 5"
+
+# ------------------------------------------------------------------------------
+# Case 6: Failed removal retains receipt entries; retry succeeds and clears receipt
+# ------------------------------------------------------------------------------
+echo "==> Case 6: Failed removal preserves receipt for retry..."
+reset_state firewalld
+run_helper --apply --subnet 10.0.0.0/24 -y >/dev/null
+
+export NOOP_REMOVE_RICH=1
+set +e
+run_helper --remove -y >/dev/null 2>&1
+rc=$?
+set -e
+unset NOOP_REMOVE_RICH
+
+[ "$rc" -ne 0 ] || { echo "FAIL: Expected non-zero exit when rules remain after removal!" >&2; exit 1; }
+[ -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Receipt was deleted despite failed removal!" >&2; exit 1; }
+[ "$(wc -l < "${RECEIPT_FILE_TEST}")" -eq 4 ] || { echo "FAIL: Expected 4 retained receipt entries for retry!" >&2; exit 1; }
+
+# Retry succeeds and clears receipt
+run_helper --remove -y >/dev/null
+[ ! -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Receipt should be cleared after successful retry!" >&2; exit 1; }
+echo "PASS: Case 6"
+
+# ------------------------------------------------------------------------------
+# Case 7: Query failure propagation (baseline-pass -> fault-fail -> restored-pass)
+# ------------------------------------------------------------------------------
+echo "==> Case 7: Query failure propagation in --check and --remove post-observation..."
+reset_state firewalld
+run_helper --apply --subnet 10.0.0.0/24 -y >/dev/null
+# Step 7a: Assert baseline --check PASSES
+run_helper --check --subnet 10.0.0.0/24 >/dev/null
+
+# Step 7b: Fail ONLY --list-rich-rules; assert --check fails with query-error diagnostic
+export FAIL_LIST_RICH=1
+set +e
+ERR_CHECK="$(run_helper --check --subnet 10.0.0.0/24 2>&1)"
+rc_check=$?
+set -e
+[ "$rc_check" -eq 1 ] || { echo "FAIL: Expected exit 1 on query failure during check, got $rc_check" >&2; exit 1; }
+echo "$ERR_CHECK" | grep -q "Failed to query firewalld" || { echo "FAIL: Missing query error diagnostic on check: $ERR_CHECK" >&2; exit 1; }
+
+# Step 7c: Fail --list-rich-rules during --remove post-removal observation
+set +e
+ERR_REMOVE="$(run_helper --remove -y 2>&1)"
+rc_remove=$?
+set -e
+unset FAIL_LIST_RICH
+
+[ "$rc_remove" -ne 0 ] || { echo "FAIL: Expected non-zero exit on query failure during remove!" >&2; exit 1; }
+echo "$ERR_REMOVE" | grep -q "Post-removal verification aborted due to firewall query error" || { echo "FAIL: Missing post-removal query error diagnostic: $ERR_REMOVE" >&2; exit 1; }
+if echo "$ERR_REMOVE" | grep -q "verified removed"; then
+    echo "FAIL: Printed 'verified removed' despite query failure!" >&2
+    exit 1
+fi
+[ -f "${RECEIPT_FILE_TEST}" ] || { echo "FAIL: Receipt lost after post-removal query failure!" >&2; exit 1; }
+
+# Step 7d: Restore mock and verify clean retry + baseline pass
+run_helper --remove -y >/dev/null
+run_helper --apply --subnet 10.0.0.0/24 -y >/dev/null
+run_helper --check --subnet 10.0.0.0/24 >/dev/null
+echo "PASS: Case 7"
+
+# ------------------------------------------------------------------------------
+# Case 8: Input CIDR validation and symlink receipt protection
+# ------------------------------------------------------------------------------
+echo "==> Case 8: Invalid --subnet rejection and symlink receipt rejection..."
+reset_state firewalld
+for bad_cidr in "192.168.1.0/24; id" "999.1.1.0/24" "192.168.1.0/33" "not-a-cidr" "192.168.01.0/24"; do
+    set +e
+    run_helper --check --subnet "$bad_cidr" >/dev/null 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo "FAIL: Accepted invalid subnet '$bad_cidr'!" >&2; exit 1; }
+done
+
+mkdir -p "${RECEIPT_DIR_TEST}"
+touch "${TEST_TMP}/outside_target"
+ln -s "${TEST_TMP}/outside_target" "${RECEIPT_FILE_TEST}"
+set +e
+ERR_SYM="$(run_helper --apply --subnet 10.0.0.0/24 -y 2>&1)"
+rc_sym=$?
+set -e
+[ "$rc_sym" -ne 0 ] || { echo "FAIL: Accepted symlinked receipt file!" >&2; exit 1; }
+echo "$ERR_SYM" | grep -q "symlinked receipt file" || { echo "FAIL: Missing symlink rejection message: $ERR_SYM" >&2; exit 1; }
+echo "PASS: Case 8"
+
+# ------------------------------------------------------------------------------
+# Case 9: UFW audit requires ALLOW IN and exact source
+# ------------------------------------------------------------------------------
+echo "==> Case 9: UFW audit negative (DENY IN) and positive (ALLOW IN) verification..."
+reset_state ufw
+cat << 'EOF' > "${MOCK_STATE}/ufw_status"
+Status: active
+50051/tcp                  DENY IN     192.168.1.0/24             # AndroGrid Control Plane gRPC
+5353/udp                   ALLOW IN    192.168.1.0/24             # AndroGrid mDNS Responder
+EOF
+set +e
+run_helper --check --subnet 192.168.1.0/24 >/dev/null
+rc_ufw_bad=$?
+set -e
+[ "$rc_ufw_bad" -eq 2 ] || { echo "FAIL: UFW audit accepted DENY IN rule!" >&2; exit 1; }
+
+cat << 'EOF' > "${MOCK_STATE}/ufw_status"
+Status: active
+50051/tcp                  ALLOW IN    192.168.1.0/24             # AndroGrid Control Plane gRPC
+5353/udp                   ALLOW IN    192.168.1.0/24             # AndroGrid mDNS Responder
+EOF
+run_helper --check --subnet 192.168.1.0/24 >/dev/null
+echo "PASS: Case 9"
+
+# ------------------------------------------------------------------------------
+# Case 10: iptables audit inspects -S INPUT tokens, ACCEPT target, and drop ordering
+# ------------------------------------------------------------------------------
+echo "==> Case 10: iptables -S INPUT negative (DROP target / after terminal DROP) and positive verification..."
+reset_state iptables
+# Negative 1: Wrong target (DROP instead of ACCEPT)
+cat << 'EOF' > "${MOCK_STATE}/iptables_spec"
+-P INPUT DROP
+-A INPUT -s 192.168.1.0/24 -p tcp -m tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j DROP
+-A INPUT -s 192.168.1.0/24 -p udp -m udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT
+EOF
+set +e
+run_helper --check --subnet 192.168.1.0/24 >/dev/null
+rc_ipt_drop=$?
+set -e
+[ "$rc_ipt_drop" -eq 2 ] || { echo "FAIL: iptables audit accepted -j DROP rule!" >&2; exit 1; }
+
+# Negative 2: ACCEPT placed AFTER unconditional terminal -A INPUT -j DROP
+cat << 'EOF' > "${MOCK_STATE}/iptables_spec"
+-P INPUT ACCEPT
+-A INPUT -j DROP
+-A INPUT -s 192.168.1.0/24 -p tcp -m tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT
+-A INPUT -s 192.168.1.0/24 -p udp -m udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT
+EOF
+set +e
+run_helper --check --subnet 192.168.1.0/24 >/dev/null
+rc_ipt_order=$?
+set -e
+[ "$rc_ipt_order" -eq 2 ] || { echo "FAIL: iptables audit accepted ACCEPT shadowed by terminal DROP!" >&2; exit 1; }
+
+# Positive: ACCEPT rules placed BEFORE terminal DROP
+cat << 'EOF' > "${MOCK_STATE}/iptables_spec"
+-P INPUT ACCEPT
+-A INPUT -s 192.168.1.0/24 -p tcp -m tcp --dport 50051 -m comment --comment "AndroGrid Control Plane gRPC" -j ACCEPT
+-A INPUT -s 192.168.1.0/24 -p udp -m udp --dport 5353 -m comment --comment "AndroGrid mDNS Responder" -j ACCEPT
+-A INPUT -j DROP
+EOF
+run_helper --check --subnet 192.168.1.0/24 >/dev/null
+echo "PASS: Case 10"
+
+echo "=== All 10 Hardened Firewall Lifecycle Verification Tests PASSED ==="

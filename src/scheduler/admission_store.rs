@@ -528,11 +528,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_concurrent_sync_during_durable_admission_write() {
-        use crate::proto::androgrid::v1::NodeCapabilities;
+        use crate::artifact::ArtifactStore;
+        use crate::proto::androgrid::v1::{
+            andro_grid_service_server::AndroGridService, ExecutionEngine, NetworkTransportType,
+            NodeCapabilities, RegisterNodeRequest, SyncNodeStateRequest,
+        };
         use crate::scheduler::ClusterScheduler;
+        use crate::transport::service::AndroGridServiceImpl;
+        use std::collections::HashMap;
         use std::sync::Arc;
+        use std::time::Duration;
+        use tonic::Request;
+
+        struct WriterGuard {
+            release_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl WriterGuard {
+            fn release(&mut self) {
+                if let Some(tx) = self.release_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        impl Drop for WriterGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        let make_caps = || NodeCapabilities {
+            is_rooted: false,
+            supported_engines: vec![ExecutionEngine::WasmWasi as i32],
+            cpu_cores: 8,
+            total_ram_bytes: 8 * 1024 * 1024 * 1024,
+            os_version: "14".to_string(),
+            abi: "arm64-v8a".to_string(),
+            is_metered: false,
+            current_transport: NetworkTransportType::NetworkTransportWifiLan as i32,
+            max_cellular_task_duration_seconds: 180,
+            battery_temperature_celsius: 25,
+            thermal_status: 0,
+        };
 
         let temp_dir =
             std::env::temp_dir().join(format!("androgrid-concurrent-sync-{}", std::process::id()));
@@ -542,31 +586,26 @@ mod tests {
         let store =
             Arc::new(DurableAdmissionStore::open_or_create(&db_path, true).expect("init store"));
         let scheduler = Arc::new(ClusterScheduler::with_admission_store(store.clone()));
+        let service = Arc::new(AndroGridServiceImpl::with_artifact_store(
+            scheduler,
+            Arc::new(ArtifactStore::new()),
+        ));
 
-        // 1. Register worker node
-        let reg_resp = scheduler
-            .register_node(
-                "worker-concurrent-01".to_string(),
-                NodeCapabilities {
-                    is_rooted: false,
-                    supported_engines: vec![1],
-                    cpu_cores: 8,
-                    total_ram_bytes: 8 * 1024 * 1024 * 1024,
-                    os_version: "14".to_string(),
-                    abi: "arm64-v8a".to_string(),
-                    is_metered: false,
-                    current_transport: 1,
-                    max_cellular_task_duration_seconds: 180,
-                    battery_temperature_celsius: 25,
-                    thermal_status: 0,
-                },
-                "0.0.1-alpha.6".to_string(),
-                1000,
-            )
-            .expect("register node");
-        let session_token = reg_resp.session_token;
+        // 1. Register existing member via production AndroGridServiceImpl before holding redb writer
+        let reg1 = service
+            .register_node(Request::new(RegisterNodeRequest {
+                node_id: "worker-concurrent-01".to_string(),
+                client_version: "0.0.1-alpha.6".to_string(),
+                capabilities: Some(make_caps()),
+                labels: HashMap::new(),
+                last_upgrade_outcome: None,
+            }))
+            .await
+            .expect("initial registration must succeed")
+            .into_inner();
+        let session_token = reg1.session_token;
 
-        // 2. Simulate ongoing durable disk commit by holding redb begin_write() in a dedicated thread
+        // 2. Hold a real redb write transaction on a dedicated thread with RAII cleanup guard
         let db = store.db.as_ref().expect("db handle").clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -577,36 +616,86 @@ mod tests {
             let _ = release_rx.blocking_recv();
             drop(write_txn);
         });
+        let mut writer_guard = WriterGuard {
+            release_tx: Some(release_tx),
+            handle: Some(writer_handle),
+        };
 
         rx.await.expect("writer acquired redb lock");
 
-        // 3. While durable redb write lock is actively held, execute sync_node_state
-        let sync_start = std::time::Instant::now();
-        let sync_res = scheduler.sync_node_state_with_outcome(
-            "worker-concurrent-01",
-            &session_token,
-            &[],
-            None,
-            1050,
+        // 3. Spawn a production RegisterNode RPC for a second member while redb write lock is held
+        let service_for_reg = service.clone();
+        let reg2_handle = tokio::spawn(async move {
+            service_for_reg
+                .register_node(Request::new(RegisterNodeRequest {
+                    node_id: "worker-concurrent-02".to_string(),
+                    client_version: "0.0.1-alpha.6".to_string(),
+                    capabilities: Some(make_caps()),
+                    labels: HashMap::new(),
+                    last_upgrade_outcome: None,
+                }))
+                .await
+        });
+
+        // 4. Wait up to 200 ms for the spawned RegisterNode RPC to acquire the admission permit
+        let wait_deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while service.admission_semaphore().available_permits() > 0
+            && std::time::Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            service.admission_semaphore().available_permits(),
+            0,
+            "spawned RegisterNode must consume the production admission permit"
         );
+        assert!(
+            !reg2_handle.is_finished(),
+            "spawned RegisterNode must remain pending while real redb write transaction is held"
+        );
+
+        // 5. Execute production service.sync_node_state for existing member while RegisterNode is blocked
+        let sync_start = std::time::Instant::now();
+        let sync_res = service
+            .sync_node_state(Request::new(SyncNodeStateRequest {
+                node_id: "worker-concurrent-01".to_string(),
+                session_token,
+                active_tasks: vec![],
+                completed_tasks: vec![],
+                last_upgrade_outcome: None,
+            }))
+            .await;
         let sync_elapsed = sync_start.elapsed();
 
-        // 4. Assert sync completes immediately without waiting for disk write txn
         assert!(
-            sync_elapsed < std::time::Duration::from_millis(50),
-            "sync_node_state took {:?}, expected < 50ms",
+            sync_elapsed < Duration::from_millis(50),
+            "service.sync_node_state took {:?}, expected < 50ms",
             sync_elapsed
         );
-        assert!(sync_res.is_ok(), "sync_node_state must succeed");
-        let resp = sync_res.unwrap();
+        let sync_resp = sync_res
+            .expect("service.sync_node_state must succeed during active durable write")
+            .into_inner();
         assert!(
-            resp.server_epoch_ms > 0,
+            sync_resp.server_epoch_ms > 0,
             "heartbeat must return valid server_epoch_ms"
         );
+        assert!(
+            !reg2_handle.is_finished(),
+            "spawned RegisterNode must still be pending before writer release"
+        );
 
-        // Release durable writer
-        let _ = release_tx.send(());
-        writer_handle.join().expect("join writer thread");
+        // 6. Release the real redb writer and assert the pending RegisterNode RPC now completes
+        writer_guard.release();
+        let reg2_res = tokio::time::timeout(Duration::from_secs(2), reg2_handle)
+            .await
+            .expect("pending RegisterNode must complete after writer release")
+            .expect("RegisterNode task must not panic")
+            .expect("RegisterNode RPC must succeed after writer release")
+            .into_inner();
+        assert!(
+            !reg2_res.session_token.is_empty(),
+            "second worker must receive a valid session token"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
