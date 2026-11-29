@@ -258,6 +258,33 @@ async fn test_admission_service_budget_timeout_under_contention() {
         Arc::new(androgrid_backend::artifact::ArtifactStore::new()),
     );
 
+    // Pre-admit worker-01 so its session is active in the scheduler
+    let initial_reg = RegisterNodeRequest {
+        node_id: "admitted-worker-01".to_string(),
+        client_version: "0.0.1-alpha.6".to_string(),
+        capabilities: Some(NodeCapabilities {
+            is_rooted: false,
+            supported_engines: vec![ExecutionEngine::WasmWasi as i32],
+            cpu_cores: 8,
+            total_ram_bytes: 8 * 1024 * 1024 * 1024,
+            os_version: "14".to_string(),
+            abi: "arm64-v8a".to_string(),
+            is_metered: false,
+            current_transport: NetworkTransportType::NetworkTransportWifiLan as i32,
+            max_cellular_task_duration_seconds: 180,
+            battery_temperature_celsius: 25,
+            thermal_status: 0,
+        }),
+        labels: std::collections::HashMap::new(),
+        last_upgrade_outcome: None,
+    };
+    let initial_resp = service
+        .register_node(Request::new(initial_reg))
+        .await
+        .expect("pre-register node must succeed")
+        .into_inner();
+    let session_token = initial_resp.session_token;
+
     // Hold the single admission permit on the production service to simulate in-flight disk admission contention
     let _held_permit = service.admission_semaphore().acquire_owned().await.unwrap();
 
@@ -308,7 +335,7 @@ async fn test_admission_service_budget_timeout_under_contention() {
     // proceed without being blocked by the admission semaphore
     let sync_req = SyncNodeStateRequest {
         node_id: "admitted-worker-01".to_string(),
-        session_token: "dummy-token".to_string(),
+        session_token,
         active_tasks: vec![],
         completed_tasks: vec![],
         last_upgrade_outcome: None,
@@ -316,13 +343,15 @@ async fn test_admission_service_budget_timeout_under_contention() {
     let sync_start = std::time::Instant::now();
     let sync_result = service.sync_node_state(Request::new(sync_req)).await;
     let sync_elapsed = sync_start.elapsed();
+
     // sync_node_state does not acquire admission semaphore; it responds immediately (< 50 ms)
     assert!(
         sync_elapsed < std::time::Duration::from_millis(50),
         "sync_node_state must not be blocked by admission contention (took {:?})",
         sync_elapsed
     );
-    assert!(sync_result.is_err() || sync_result.is_ok());
+    let sync_resp = sync_result.expect("sync_node_state must succeed for admitted worker");
+    assert!(sync_resp.into_inner().server_epoch_ms > 0);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

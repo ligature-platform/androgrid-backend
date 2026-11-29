@@ -527,4 +527,87 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[tokio::test]
+    async fn test_concurrent_sync_during_durable_admission_write() {
+        use crate::proto::androgrid::v1::NodeCapabilities;
+        use crate::scheduler::ClusterScheduler;
+        use std::sync::Arc;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("androgrid-concurrent-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let db_path = temp_dir.join("concurrent.redb");
+
+        let store =
+            Arc::new(DurableAdmissionStore::open_or_create(&db_path, true).expect("init store"));
+        let scheduler = Arc::new(ClusterScheduler::with_admission_store(store.clone()));
+
+        // 1. Register worker node
+        let reg_resp = scheduler
+            .register_node(
+                "worker-concurrent-01".to_string(),
+                NodeCapabilities {
+                    is_rooted: false,
+                    supported_engines: vec![1],
+                    cpu_cores: 8,
+                    total_ram_bytes: 8 * 1024 * 1024 * 1024,
+                    os_version: "14".to_string(),
+                    abi: "arm64-v8a".to_string(),
+                    is_metered: false,
+                    current_transport: 1,
+                    max_cellular_task_duration_seconds: 180,
+                    battery_temperature_celsius: 25,
+                    thermal_status: 0,
+                },
+                "0.0.1-alpha.6".to_string(),
+                1000,
+            )
+            .expect("register node");
+        let session_token = reg_resp.session_token;
+
+        // 2. Simulate ongoing durable disk commit by holding redb begin_write() in a dedicated thread
+        let db = store.db.as_ref().expect("db handle").clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let writer_handle = std::thread::spawn(move || {
+            let write_txn = db.begin_write().expect("begin write");
+            let _ = tx.send(());
+            let _ = release_rx.blocking_recv();
+            drop(write_txn);
+        });
+
+        rx.await.expect("writer acquired redb lock");
+
+        // 3. While durable redb write lock is actively held, execute sync_node_state
+        let sync_start = std::time::Instant::now();
+        let sync_res = scheduler.sync_node_state_with_outcome(
+            "worker-concurrent-01",
+            &session_token,
+            &[],
+            None,
+            1050,
+        );
+        let sync_elapsed = sync_start.elapsed();
+
+        // 4. Assert sync completes immediately without waiting for disk write txn
+        assert!(
+            sync_elapsed < std::time::Duration::from_millis(50),
+            "sync_node_state took {:?}, expected < 50ms",
+            sync_elapsed
+        );
+        assert!(sync_res.is_ok(), "sync_node_state must succeed");
+        let resp = sync_res.unwrap();
+        assert!(
+            resp.server_epoch_ms > 0,
+            "heartbeat must return valid server_epoch_ms"
+        );
+
+        // Release durable writer
+        let _ = release_tx.send(());
+        writer_handle.join().expect("join writer thread");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
