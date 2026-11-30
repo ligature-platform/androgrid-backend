@@ -10,8 +10,9 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /usr/src/androgrid-backend
 
-# Add WebAssembly compilation target for edge workloads
-RUN rustup target add wasm32-wasip1
+# Install exact MSRV compiler toolchain and edge compilation target
+RUN rustup toolchain install 1.100.1 --profile minimal --target wasm32-wasip1 && \
+    rustup default 1.100.1
 
 # Copy project manifests
 COPY Cargo.toml Cargo.lock build.rs ./

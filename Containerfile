@@ -6,6 +6,10 @@ FROM docker.io/library/rust:1-bookworm AS builder
 
 WORKDIR /usr/src/androgrid-backend
 
+# Ensure toolchain matches Cargo.toml rust-version (1.100.1)
+RUN rustup toolchain install 1.100.1 --profile minimal && \
+    rustup default 1.100.1
+
 # Copy dependency manifests and build scripts
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto ./proto

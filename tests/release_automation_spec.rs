@@ -282,7 +282,12 @@ fn test_compose_healthcheck_probe() {
 /// Traces to: AGENTS.md Typographic Standards
 #[test]
 fn test_zero_unicode_dashes_in_release_artifacts() {
-    let files_to_check = ["Dockerfile", "Containerfile", "Cargo.toml"];
+    let files_to_check = [
+        "Dockerfile",
+        "Containerfile",
+        "Cargo.toml",
+        "deploy/all-in-one/Containerfile",
+    ];
 
     for file_name in files_to_check {
         let path = get_project_root().join(file_name);
@@ -303,5 +308,65 @@ fn test_zero_unicode_dashes_in_release_artifacts() {
                 );
             }
         }
+    }
+}
+
+/// Validates that all container builder stages explicitly align their compiler
+/// toolchain with the rust-version specified in Cargo.toml.
+///
+/// Prevents release container build failure (cargo exit 101) due to MSRV mismatches
+/// when base images provide an older rustc version than required by dependencies.
+///
+/// Traces to: AG-SPEC-2026-V2, [REQ-OP-001], [REQ-OP-004], [NFR-SEC-001], [NFR-PERF-001]
+#[test]
+fn test_container_compiler_msrv_alignment() {
+    let cargo_toml_path = get_project_root().join("Cargo.toml");
+    let cargo_toml = fs::read_to_string(&cargo_toml_path).expect("Failed to read Cargo.toml");
+
+    let rust_version_line = cargo_toml
+        .lines()
+        .find(|line| line.starts_with("rust-version"))
+        .expect("Cargo.toml must define rust-version");
+    let rust_version = rust_version_line
+        .split('=')
+        .nth(1)
+        .expect("rust-version value")
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'');
+
+    assert!(
+        !rust_version.is_empty(),
+        "rust-version in Cargo.toml must not be empty"
+    );
+
+    let container_files = [
+        get_project_root()
+            .join("deploy")
+            .join("all-in-one")
+            .join("Containerfile"),
+        get_project_root().join("Dockerfile"),
+        get_project_root().join("Containerfile"),
+    ];
+
+    for path in container_files {
+        assert!(path.exists(), "Container file must exist: {:?}", path);
+        let content = fs::read_to_string(&path).expect("Failed to read container file");
+
+        let expected_install = format!("rustup toolchain install {}", rust_version);
+        let expected_default = format!("rustup default {}", rust_version);
+
+        assert!(
+            content.contains(&expected_install),
+            "Container file {:?} must install required MSRV toolchain: '{}'",
+            path,
+            expected_install
+        );
+        assert!(
+            content.contains(&expected_default),
+            "Container file {:?} must set default toolchain to match MSRV: '{}'",
+            path,
+            expected_default
+        );
     }
 }
