@@ -10,6 +10,10 @@ This documentation portal provides an authoritative, searchable reference for sy
 
 ---
 
+## Current developer alpha
+
+[Start with the current alpha setup](getting_started/alpha_start_here.md) for the Android and backend pairing sequence and the status of release qualification.
+
 ## Architectural Scope and Mission
 
 AndroGrid harnesses idle compute capacity across heterogeneous Android mobile devices while strictly upholding battery longevity, radio resource efficiency, and hardware security boundaries.
