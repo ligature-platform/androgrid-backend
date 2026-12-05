@@ -212,6 +212,8 @@ Output:
 
 ### `androgrid-cli pair`
 
+For an operator-dashboard session, use `POST /api/pair`, then confirm the session through the dashboard with `POST /api/pair/confirm`. That confirmation accepts the operator PIN through the dashboard or its API. The CLI pairing command below does not take a PIN flag. Keep the PIN, token and QR payload private.
+
 Generates a time-bounded ephemeral device pairing token, renders an interactive high-contrast ANSI UTF-8 QR code directly in the terminal, and provides a textual fallback payload for zero-configuration Android worker node onboarding.
 
 Traceability: `[INV-002]`, `[NFR-SEC-001]`, `[REQ-OP-001]`.
