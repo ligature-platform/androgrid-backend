@@ -1,6 +1,7 @@
 # Summary
 
 - [Introduction](README.md)
+- [Current developer alpha](getting_started/alpha_start_here.md)
 - [System Architecture](architecture/system_overview.md)
 - [ISO 29148 Traceability Matrix](traceability_matrix.md)
 - [Getting Started & Quickstart](getting_started/quickstart.md)

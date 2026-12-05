@@ -6,6 +6,16 @@ Traceability: `[REQ-OP-001]`, `[REQ-OP-004]`, `[INV-001]`, `[INV-002]`, `[ANTI-0
 
 ---
 
+## Native LAN path and fresh state
+
+For a native backend, select a compatible Android worker and backend pair before deployment. Keep the backend's runtime CA certificate, server certificate and server key separate from the operator certificate and private key. Configure the reachable LAN endpoint and include its DNS name or IP address in the server certificate's SAN. During an authorized pairing session, the backend signing CA key remains host-only and is supplied only to the backend signing workflow.
+
+On first launch against a deliberately new admission database, pass `--init-admission-db` to the backend, or set `ANDROGRID_INIT_ADMISSION_DB=1` for that initialization. Ordinary startup against missing state refuses to create a database. A missing database that you expected to exist needs investigation before initialization.
+
+Create a short-lived pairing session in the operator dashboard and confirm it there using the operator PIN. The dashboard uses `POST /api/pair` followed by `POST /api/pair/confirm`. Enter only the confirmed payload in the worker and keep the PIN, token and credentials private. After enrollment, confirm the intended identity appears in the operator's `nodes` output before submitting work.
+
+The retained private alpha test used a native Windows backend. The container options below are separate deployment paths.
+
 ## Deployment Pathways
 
 AndroGrid supports two deployment pathways:
@@ -58,7 +68,7 @@ AndroGrid standardizes on **Podman** (`podman compose`) over traditional Docker 
 
 Before starting, ensure the following utilities are installed on your host system:
 - **Podman & Podman Compose:** Podman version 4.5+ with `podman-compose` or `podman compose` provider.
-- **Rust Toolchain:** Version 1.82 or newer (`rustup default stable`) for compiling client binaries.
+- **Rust toolchain:** Use the version required by the selected checkout's `Cargo.toml` when building from source.
 - **OpenSSL:** Version 1.1.1 or 3.0+ for generating cryptographic X.509 v3 certificates.
 - **Bash Shell:** Linux, macOS, or WSL2 / Git Bash on Windows.
 
@@ -75,8 +85,9 @@ cd androgrid-backend
 # Build the CLI binary
 cargo build --bin androgrid-cli --release
 
-# Generate the split runtime/operator PKI hierarchy
-./target/release/androgrid-cli cert init --out ./deploy/pki --san localhost
+# Set LAN_HOST_OR_IP to the DNS name or LAN IP that the worker will use.
+# Generate the split runtime/operator PKI hierarchy.
+./target/release/androgrid-cli cert init --out ./deploy/pki --san "$LAN_HOST_OR_IP"
 ```
 
 ### Parameter Breakdown & Architectural Significance
@@ -125,10 +136,10 @@ podman compose up -d --build
 ### Container Blueprint Breakdown (`deploy/podman-compose.yml`)
 
 Here is what happens during initialization:
-- **`build.dockerfile: Containerfile`:** Compiles `androgrid-backend` inside a multi-stage Debian Bookworm container using Rust 1.82, dropping all root privileges and running as unprivileged user `androgrid` (UID 10001).
+- **`build.dockerfile: Containerfile`:** Compiles `androgrid-backend` inside a multi-stage Debian Bookworm container using the Rust image declared by the selected Containerfile, dropping all root privileges and running as unprivileged user `androgrid` (UID 10001).
 - **`ports: ["50051:50051"]`:** Binds the gRPC transport port to host port `50051`.
 - **`ANDROGRID_LISTEN_ADDR=0.0.0.0:50051`:** Instructs Tonic to bind to all network interfaces inside the container namespace.
-- **`ANDROGRID_CA_CERT_PATH=/etc/androgrid/pki/ca.crt`:** Configures client authentication trust store. Any incoming connection lacking a client certificate signed by this CA is rejected during TLS 1.3 handshake.
+- **`ANDROGRID_CA_CERT_PATH=/etc/androgrid/pki/ca.crt`:** Configures client authentication trust store. The dual-plane listener permits bootstrap enrollment without an existing worker certificate. Authenticated worker and operator RPCs still enforce their own client identity requirements.
 - **`ANDROGRID_HEARTBEAT_SECS=2`:** Sets the Wi-Fi declarative state sync heartbeat window to 2.0 seconds (`[REQ-OP-002]`).
 - **`ANDROGRID_LEASE_TIMEOUT_SECS=10`:** Marks worker nodes as disconnected if heartbeats lapse beyond 10 seconds.
 - **`volumes: ["./pki/runtime:/etc/androgrid/pki:ro,Z"]`:** Mounts only the runtime certificates as read-only (`:ro`) with private SELinux volume relabeling (`:Z`), keeping `operator/admin.key` and `operator/ca.key` off the container. (Pass `-f docker-compose.yml -f docker-compose.pairing.yml` when enabling online QR enrollment.)

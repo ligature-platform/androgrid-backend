@@ -10,7 +10,11 @@ Traceability: `[REQ-OP-001]`, `[REQ-OP-002]`, `[REQ-OP-003]`, `[REQ-VER-001]`, `
 
 ---
 
-## Device Prerequisites & Compatibility Matrix
+## Current alpha onboarding
+
+Follow the [current developer alpha entry](../getting_started/alpha_start_here.md) for host preparation and the canonical [Android worker guide](https://ligature-platform.github.io/androgrid-android/worker-guide.html) for installation and enrollment. Verify the worker appears in the operator inventory after enrollment. The USB and PKI import instructions below are retained as historical developer procedures.
+
+## Historical device prerequisites and procedures
 
 Before enrolling a device, verify that it meets the following hardware and operating system requirements:
 
