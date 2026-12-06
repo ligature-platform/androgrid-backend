@@ -33,6 +33,4 @@ All contributors are expected to uphold our [Code of Conduct](CODE_OF_CONDUCT.md
 
 ## Reporting Issues
 
-- Use the GitHub Issue Tracker to report bugs or request features.
-- Provide minimal reproducible examples, Rust version (`rustc --version`), and host environment details.
-- For security issues, do NOT open a public issue. Refer to [SECURITY.md](SECURITY.md).
+See [SUPPORT.md](SUPPORT.md) for alpha feedback and what to include in a public report. For suspected vulnerabilities, use the private route in [SECURITY.md](SECURITY.md).
