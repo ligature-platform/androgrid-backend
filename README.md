@@ -102,6 +102,8 @@ See [workloads/wasi-starter](workloads/wasi-starter/README.md) for a complete st
 
 ## Getting Started
 
+For the current developer alpha, use the [native setup and verified downloads](docs/src/getting_started/alpha_start_here.md).
+
 ### Turnkey All-In-One Deployment (Zero-Config)
 
 Deploy the entire AndroGrid control plane stack with a single container command without manual PKI generation, firewall rules, or configuration files:
@@ -176,6 +178,8 @@ androgrid-backend/
 ---
 
 ## Community and Governance
+
+See [SUPPORT.md](SUPPORT.md) for alpha feedback and private security reporting.
 
 We welcome contributions to AndroGrid! Please review our community guidelines:
 

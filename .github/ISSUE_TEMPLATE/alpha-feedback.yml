@@ -1,0 +1,41 @@
+name: Alpha feedback
+description: Report a reproducible alpha problem with versions and a sanitized result.
+title: "[Alpha] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use the private vulnerability route in SECURITY.md for security reports. Keep raw logs, pairing PINs and tokens, private keys, certificates, session IDs, private paths, and device identifiers out of public reports.
+  - type: dropdown
+    id: stage
+    attributes:
+      label: First failing step
+      options:
+        - Install
+        - Enroll
+        - Register
+        - Submit or run a task
+        - Update
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions and environment
+      description: Include Android and backend versions or commits, any public artifact hashes, and relevant Android API level, ABI, or root state.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps and result
+      description: Give the shortest reproduction and describe what you expected and what occurred.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostic
+    attributes:
+      label: Sanitized diagnostic (optional)
+      description: Include the fixed stage, exception class, and gRPC status code if available. Leave this blank if you have only raw logs.
