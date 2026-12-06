@@ -10,9 +10,48 @@ The archive comes from the native Windows job at [backend revision d74a01a](http
 
 ## Set up a host and worker
 
-1. Use the [native LAN quickstart](quickstart.md#native-lan-path-and-fresh-state) with the Windows executables. Set the backend's `ANDROGRID_WORKER_APK_URL` to the [explicit alpha.7 APK URL](https://github.com/ligature-platform/androgrid-android/releases/download/v0.0.1-alpha.7/androgrid-worker.apk) so the operator pairing screen uses the same download. Give the worker a reachable TLS endpoint that matches the server certificate. Initialize admission storage only when creating new state.
-2. Stop participation and verify idle before an in-place update. Check the installed package's signing lineage. If the worker registers after the update, keep using its saved credentials. The [worker guide](https://ligature-platform.github.io/androgrid-android/worker-guide.html) covers operator-authorized fresh enrollment if the saved identity still cannot register after endpoint and CA checks.
-3. Generate and confirm a short-lived pairing session on the operator side for fresh enrollment. Keep the PIN, token and credentials private. Verify the intended worker appears in the operator inventory.
+Extract the Windows ZIP into a fresh dedicated directory. In a Bash-compatible shell there, set `LAN_IP` to the Windows host's LAN IPv4 address that the worker can reach. Use free ports on that host. This example binds gRPC to the chosen LAN address and keeps the operator UI and artifact listener on loopback.
+
+```bash
+(
+  set -eu
+  : "${LAN_IP:?Set LAN_IP to the LAN IPv4 address of the Windows host}"
+  mkdir ./deploy
+  mkdir ./deploy/state
+  ./androgrid-cli.exe cert init --out ./deploy/pki --san "$LAN_IP"
+
+  export ANDROGRID_LISTEN_ADDR="${LAN_IP}:50051"
+  export ANDROGRID_CLUSTER_ENDPOINT="https://${LAN_IP}:50051"
+  export ANDROGRID_ARTIFACT_LISTEN_ADDR=127.0.0.1:50052
+  export ANDROGRID_ARTIFACT_DIR=./deploy/state/artifacts
+  export ANDROGRID_WEB_LISTEN_ADDR=127.0.0.1:8080
+  export ANDROGRID_ENABLE_WEB_UI=true
+  export ANDROGRID_ENABLE_MDNS=false
+  export ANDROGRID_ALLOW_PAIRING=true
+  export ANDROGRID_CA_CERT_PATH=./deploy/pki/runtime/ca.crt
+  export ANDROGRID_SERVER_CERT_PATH=./deploy/pki/runtime/server.crt
+  export ANDROGRID_SERVER_KEY_PATH=./deploy/pki/runtime/server.key
+  export ANDROGRID_CA_KEY_PATH=./deploy/pki/operator/ca.key
+  export ANDROGRID_ADMISSION_DB=./deploy/state/admission.redb
+  export ANDROGRID_WORKER_APK_URL=https://github.com/ligature-platform/androgrid-android/releases/download/v0.0.1-alpha.7/androgrid-worker.apk
+  ./androgrid-backend.exe --init-admission-db
+)
+```
+
+If `deploy` already exists, the first `mkdir` stops the setup. On a later intentional restart, use the same TLS paths and database and omit `--init-admission-db`. See the [native LAN quickstart](quickstart.md#native-lan-path-and-fresh-state) for credential separation and fresh-state behavior.
+
+1. Stop participation and verify idle before an in-place update. Check the installed package's signing lineage. If the worker registers after the update, keep using its saved credentials. The [worker guide](https://ligature-platform.github.io/androgrid-android/worker-guide.html) covers operator-authorized fresh enrollment if the saved identity still cannot register after endpoint and CA checks.
+2. On the Windows host, open the [loopback operator UI](http://127.0.0.1:8080). For fresh enrollment, generate a short-lived pairing session and confirm it there using the operator PIN. Keep the PIN, token and credentials private. On the worker, enroll with the confirmed payload and start participation.
+3. In a second shell in the extracted directory, set `CLUSTER_ENDPOINT` to the same `https://LAN_IP:50051` URL used for the backend. Verify the intended worker in the operator inventory:
+
+   ```bash
+   ./androgrid-cli.exe \
+     --endpoint "$CLUSTER_ENDPOINT" \
+     --ca-cert ./deploy/pki/runtime/ca.crt \
+     --client-cert ./deploy/pki/operator/admin.crt \
+     --client-key ./deploy/pki/operator/admin.key \
+     nodes
+   ```
 
 ## Run one bounded workload
 
