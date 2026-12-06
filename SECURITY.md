@@ -1,34 +1,9 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+Security reports for the current developer alpha are handled on a best-effort basis.
 
-Only the latest release on the `main` branch is actively supported with security updates.
+Use [Report a vulnerability](https://github.com/ligature-platform/androgrid-backend/security/advisories/new) to report a suspected vulnerability in AndroGrid Control Plane privately. Keep vulnerability reports out of public issues.
 
-| Version | Supported |
-| :--- | :--- |
-| Latest (`main`) | :white_check_mark: |
-| Older releases | :x: |
+Include the affected version or commit and the public artifact hash if available, the impact, and the minimal steps needed to reproduce it. Remove credentials, keys, pairing values, and identifying data. Maintainers may request additional details through the private advisory. Please coordinate any disclosure through that advisory.
 
----
-
-## Reporting a Vulnerability
-
-The AndroGrid team takes security vulnerabilities seriously.
-
-If you believe you have discovered a vulnerability in this project:
-
-1. **Do NOT open a public GitHub issue.**
-2. Report the vulnerability privately through GitHub Security Advisory:
-   - Navigate to the **Security** tab of this repository.
-   - Click **Report a vulnerability**.
-3. Alternatively, contact the maintainer directly via the contact methods listed on the repository profile.
-
-### What to Include in Your Report
-- A detailed description of the vulnerability and its potential impact.
-- Step-by-step reproduction instructions or proof-of-concept (PoC) code.
-- Suggested remediations or mitigations, if known.
-
-### Response Timeline
-- We will acknowledge receipt of your vulnerability report within 48 hours.
-- We will provide regular status updates regarding verification and patch deployment.
-- We kindly ask for responsible coordinated disclosure while a fix is being prepared.
+For ordinary help or bug reports, see [SUPPORT.md](SUPPORT.md).

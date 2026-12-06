@@ -8,13 +8,13 @@ Traceability: `[REQ-OP-001]`, `[REQ-OP-004]`, `[INV-001]`, `[INV-002]`, `[ANTI-0
 
 ## Native LAN path and fresh state
 
-For a native backend, select a compatible Android worker and backend pair before deployment. Keep the backend's runtime CA certificate, server certificate and server key separate from the operator certificate and private key. Configure the reachable LAN endpoint and include its DNS name or IP address in the server certificate's SAN. During an authorized pairing session, the backend signing CA key remains host-only and is supplied only to the backend signing workflow.
+For a native backend, use the [current alpha downloads](alpha_start_here.md) to select the worker, backend, CLI, and first workload. Keep the backend's runtime CA certificate, server certificate and server key separate from the operator certificate and private key. Configure the reachable LAN endpoint and include its DNS name or IP address in the server certificate's SAN. During an authorized pairing session, the backend signing CA key remains host-only and is supplied only to the backend signing workflow.
 
 On first launch against a deliberately new admission database, pass `--init-admission-db` to the backend, or set `ANDROGRID_INIT_ADMISSION_DB=1` for that initialization. Ordinary startup against missing state refuses to create a database. A missing database that you expected to exist needs investigation before initialization.
 
 Create a short-lived pairing session in the operator dashboard and confirm it there using the operator PIN. The dashboard uses `POST /api/pair` followed by `POST /api/pair/confirm`. Enter only the confirmed payload in the worker and keep the PIN, token and credentials private. After enrollment, confirm the intended identity appears in the operator's `nodes` output before submitting work.
 
-The retained private alpha test used a native Windows backend. The container options below are separate deployment paths.
+For the Windows companion, follow the [bounded native workload example](alpha_start_here.md#run-one-bounded-workload). The container options below are separate deployment paths.
 
 ## Deployment Pathways
 
