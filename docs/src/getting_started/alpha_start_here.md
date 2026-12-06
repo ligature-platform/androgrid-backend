@@ -10,7 +10,7 @@ The archive comes from the native Windows job at [backend revision d74a01a](http
 
 ## Set up a host and worker
 
-Extract the Windows ZIP into a fresh dedicated directory. In a Bash-compatible shell there, set `LAN_IP` to the Windows host's LAN IPv4 address that the worker can reach. Use free ports on that host. This example binds gRPC to the chosen LAN address and keeps the operator UI and artifact listener on loopback.
+Extract the Windows ZIP into a fresh dedicated directory and save `http_benchmark.wasm` beside the executables. In a Bash-compatible shell there, set `LAN_IP` to the Windows host's LAN IPv4 address that the worker can reach. Use free ports on that host. This example binds gRPC to the chosen LAN address and keeps the operator UI and artifact listener on loopback.
 
 ```bash
 (
