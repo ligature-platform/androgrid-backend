@@ -1,7 +1,7 @@
 # ADR-004: Interactive Cluster Demo Assets & Hardware Feasibility FAQ
 
 ## Status
-Accepted
+Accepted for the original demo and FAQ. The enrollment and charging notes below document the original showcase. For current instructions, use the [native enrollment guide](../getting_started/alpha_start_here.md) and the [OEM charging guidance](../showcase/economics_faq.md).
 
 ## Architectural Scope & Requirements
 - **Feature Reference:** Issue #28
@@ -16,7 +16,7 @@ Deploying distributed compute workloads across heterogeneous mobile devices intr
 Key engineering requirements:
 1. **Visual Demonstration (`[REQ-PUB-001]`):** Provide a compact, end-to-end animated demonstration showing orchestrator startup, device enrollment, workload execution, and progress bars.
 2. **Asset Size Bounds:** Media assets must not inflate repository clone sizes. The demo asset must stay strictly under 5 MB.
-3. **Empirical Rationale:** FAQ claims must cite verified architectural invariants: 80% charging limits, 38 C / 35 C thermal hysteresis (`ThermalSafetyGuard`), 200 ms cellular socket teardown (`[NFR-POW-001]`), and zero keepalive (`[ANTI-001]`).
+3. **Empirical Rationale:** The original FAQ discussed an 80% charging ceiling, 38 C / 35 C thermal hysteresis (`ThermalSafetyGuard`), 200 ms cellular socket teardown (`[NFR-POW-001]`), and zero keepalive (`[ANTI-001]`). An 80% ceiling is an optional OEM setting where available. Where supported, set the ceiling in the device's battery settings.
 4. **Ecosystem Navigation:** Present a unified architectural map linking `androgrid-backend`, `androgrid-android`, and normative specification contracts (`AG-SPEC-2026-V2`).
 5. **Typographic Standard:** Zero occurrences of Unicode em dashes (U+2014) or en dashes (U+2013).
 
@@ -27,10 +27,10 @@ We implement an integrated documentation and visual feasibility subsystem within
 
 1. **High-Resolution Animated Demonstration Asset (`docs/assets/demo.gif`):**
    - Programmatically generated using a headless PIL rendering engine (`tools/docs/generate_demo_gif.py`).
-   - Illustrates end-to-end flow: `podman compose up`, `androgrid-cli nodes enroll --format qr`, worker connection, and parallel image tiling benchmark execution.
+   - The original animation shows `podman compose up`, the obsolete `androgrid-cli nodes enroll --format qr` command, worker connection, and a parallel image tiling benchmark. Follow the current enrollment guide for dashboard pairing or use the authenticated `androgrid-cli pair` command.
    - Optimized with adaptive 128-color quantization to achieve sub-200 KB footprint (164 KB), well below the 5 MB upper bound.
 2. **Empirical Hardware Feasibility FAQ (`docs/src/showcase/economics_faq.md`):**
-   - Directly tackles battery longevity (80% charge ceiling, SEI layer mitigation), thermal hysteresis (38 C cutoff, 35 C resume), and comparative efficiency against Raspberry Pi and x86 hardware.
+   - Covers battery longevity (optional OEM charging limits and SEI layer mitigation), thermal hysteresis (38 C cutoff, 35 C resume), and comparative efficiency against Raspberry Pi and x86 hardware.
    - Highlights ARM big.LITTLE power efficiency (15-50 mW idle sleep vs 3-4W RPi idle) and built-in hardware peripherals (UPS battery, Wi-Fi 6, hardware crypto).
 3. **Ecosystem Architecture & Navigation Portal (`docs/src/showcase/ecosystem.md`):**
    - Unifies the core pillars: Control Plane (`androgrid-backend`), Mobile Client (`androgrid-android`), and System Architecture Specification (`AG-SPEC-2026-V2`).
