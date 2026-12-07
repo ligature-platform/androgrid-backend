@@ -47,7 +47,7 @@ podman run -d --net=host -v androgrid-data:/data:Z ghcr.io/ligature-platform/and
    - View the live pairing QR code to enroll Android devices with a single camera scan.
    - Monitor connected worker nodes in real time (SoC / ABI, RAM, Battery %, OS version, active tasks).
    - Download the worker APK directly to the device or scan the APK download QR code.
-5. **Operator Confirmation Gate:** Turnkey enrollment requires operator authorization before minting mTLS client certificates. When an Android worker scans the pairing QR code, the orchestrator issues a pending token. The operator authorizes device enrollment by entering the 6-digit confirmation PIN (printed to the orchestrator console / container logs) into the Web UI dashboard or operator CLI, preventing unauthorized network-adjacent devices from minting certificates.
+5. **Operator Confirmation Gate:** In the dashboard, create a pending pairing session, then confirm it with the 6-digit operator PIN from the orchestrator console or container logs. Give the worker the confirmed QR code or payload. The authenticated `androgrid-cli pair` command is a separate way to generate a pairing token and has no PIN input. Keep the PIN, token and QR payload private.
 
 ---
 
@@ -237,16 +237,15 @@ Submit the task to the cluster queue:
 
 #### What Happens Under the Hood:
 1. **SHA-256 Digesting:** The CLI computes the cryptographic SHA-256 checksum of the WASM bytecode.
-2. **Content-Addressed Registration:** The bytecode is uploaded to the orchestrator artifact store via `AdminService.UploadArtifact`.
-3. **Decoupled Task Dispatch:** The CLI dispatches a lightweight `SubmitTaskRequest` (under 1 KB) referencing `artifact_sha256`. Workers retrieve the verified bytecode via `AndroGridService.FetchArtifact` over the same authenticated mTLS 1.3 channel (`50051`), preserving sub-4KB leases and baseband radio sleep deadlines (`[NFR-POW-001]`).
+2. **Content-Addressed Upload:** With the TLS credentials shown above, the CLI uploads the bytecode to the cluster over mTLS with `PUT /v1/blobs`. The legacy `AdminService.UploadArtifact` RPC is used in plaintext development mode.
+3. **Decoupled Task Dispatch:** The CLI submits a gRPC task request with `artifact_sha256` in place of the bytecode. When the module is absent from its cache, a worker with an mTLS blob client downloads it with `GET /v1/blobs/<sha256>` and checks the digest before use. The worker uses the legacy `AndroGridService.FetchArtifact` RPC only when no HTTP blob fetcher is configured.
 
 Output:
 ```text
-[+] Bytecode artifact uploaded to content-addressed storage
-    SHA-256: 3c79a8bc43f55de17e88ef22ad71e860951a8bc4953c52e42efaa7be04294d1a
-    URL:     https://127.0.0.1:50051/artifacts/3c79a8bc43f55de17e88ef22ad71e860951a8bc4953c52e42efaa7be04294d1a.wasm
-[+] Task successfully enqueued
-    Task ID: task_7e8b91c2_f024_4b89_8d11_0234a9b51e44
+Task Submission Result:
+  Task ID:  task_7e8b91c2_f024_4b89_8d11_0234a9b51e44
+  Accepted: true
+  Message:  <server response>
 ```
 
 ---
@@ -280,6 +279,6 @@ Query the task execution state using the returned `Task ID`:
 
 ## Summary of Next Steps
 
-- Explore the [Operator Manual](operator/cli_manual.html) for advanced CLI configurations and JSON automation pipelines.
-- Read the [Cloudflare Ingress Guide](ingress/cloudflare_tunnel.html) to expose your local Podman orchestrator to remote cellular workers without port-forwarding rules.
-- Review [Security Architecture](security/architecture.html) to understand mTLS 1.3 handshakes and cellular radio sleep mechanisms.
+- Explore the [Operator Manual](../operator/cli_manual.html) for advanced CLI configurations and JSON automation pipelines.
+- Read the [Cloudflare Ingress Guide](../ingress/cloudflare_tunnel.html) to expose your local Podman orchestrator to remote cellular workers without port-forwarding rules.
+- Review [Security Architecture](../security/architecture.html) to understand mTLS 1.3 handshakes and cellular radio sleep mechanisms.

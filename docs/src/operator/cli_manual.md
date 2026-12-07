@@ -94,7 +94,7 @@ Expected JSON Output:
 ### `androgrid-cli submit`
 
 Enqueues a new compute workload into the cluster scheduling queue. Operates in two modes:
-1. **Decoupled Artifact Mode (Default):** Uploads the WASM bytecode to the content-addressed artifact store via `AdminService.UploadArtifact` and passes a lightweight URL reference, keeping gRPC payloads sub-4KB (`[NFR-POW-001]`).
+1. **Decoupled Artifact Mode (Default):** With TLS credentials, the CLI uploads WASM bytecode to the content-addressed store over mTLS with `PUT /v1/blobs` and submits its SHA-256 digest in the gRPC task request. The legacy `AdminService.UploadArtifact` RPC is used in plaintext development mode. On a cache miss, a worker with an mTLS blob client fetches the module with `GET /v1/blobs/<sha256>` and verifies its digest. The worker uses the legacy `AndroGridService.FetchArtifact` RPC only when no HTTP blob fetcher is configured.
 2. **In-Band Mode (`--inline`):** Retains raw bytecode in the gRPC message payload (restricted by `[NFR-PERF-001]` 16 MB frame limit).
 
 Traceability: `[REQ-OP-003]`, `[INV-004]`, `[INV-005]`, `[NFR-POW-001]`, `[NFR-PERF-001]`.
@@ -111,7 +111,7 @@ Traceability: `[REQ-OP-003]`, `[INV-004]`, `[INV-005]`, `[NFR-POW-001]`, `[NFR-P
 | `--root` | Boolean Flag | No | `false` | Grants root execution privileges. Requires `--shell`. Only executed by rooted worker nodes (`[INV-006]`). |
 | `--timeout <SECS>` | Integer | No | `30` | Maximum allowed runtime in seconds before the orchestrator triggers task timeout. |
 | `--requires-unmetered` | Boolean Flag | No | `false` | When enabled, prevents scheduling to cellular workers (`[ANTI-003]`). Restricts to Wi-Fi nodes. |
-| `--artifact-url <URL>` | String | No | None | **Deprecated:** Rejected by the CLI. Omit this flag so bytecode is uploaded via `UploadArtifact` and resolved by workers over mTLS `FetchArtifact`. |
+| `--artifact-url <URL>` | String | No | None | **Deprecated:** Rejected by the CLI. Omit this flag and use `--wasm` for the default content-addressed upload. |
 | `--env <KEY=VALUE>` | Key-Value Pair | No | Empty | Environment variables provided to the runtime environment. Can be specified multiple times. |
 
 #### Example Invocation: Standard WASM Submission
@@ -126,11 +126,10 @@ androgrid-cli submit \
 
 Expected Output:
 ```text
-[+] Bytecode artifact uploaded to content-addressed storage
-    SHA-256: 3c79a8bc43f55de17e88ef22ad71e860951a8bc4953c52e42efaa7be04294d1a
-    URL:     https://127.0.0.1:50051/artifacts/3c79a8bc43f55de17e88ef22ad71e860951a8bc4953c52e42efaa7be04294d1a.wasm
-[+] Task successfully enqueued
-    Task ID: task_c9f28a7e_41b3_4e89_a248_18a28f731e50
+Task Submission Result:
+  Task ID:  task_c9f28a7e_41b3_4e89_a248_18a28f731e50
+  Accepted: true
+  Message:  <server response>
 ```
 
 ---
@@ -416,7 +415,7 @@ androgrid-cli top --endpoint https://127.0.0.1:50051 --refresh-rate 1
 
 ### `androgrid-cli group`
 
-Manages multi-partition `TaskGroup` workloads and atomic epoch replacements (`ADR-006`). For WASM workloads, `submit` and `replace` automatically upload the `.wasm` binary to `ArtifactStore` via `UploadArtifact` and reference its SHA-256 digest in `TaskTemplate` (`[NFR-PERF-001]`).
+Manages multi-partition `TaskGroup` workloads and atomic epoch replacements (`ADR-006`). For WASM workloads, `submit` and `replace` use the same artifact upload as standalone `submit` (mTLS `PUT /v1/blobs` with TLS credentials) and reference the module by its SHA-256 digest in `TaskTemplate` (`[NFR-PERF-001]`).
 
 Traceability: `[REQ-OP-004]`, `[INV-004]`, `[INV-006]`, `[NFR-PERF-001]`, `[NFR-REL-001]`.
 
