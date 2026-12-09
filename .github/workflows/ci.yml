@@ -46,6 +46,9 @@ jobs:
       - name: Execute Unit and Property Tests
         run: cargo test --locked --all-targets
 
+      - name: Verify Dashboard Pairing Behavior
+        run: node --test tests/dashboard_pairing.test.cjs
+
       - name: Verify Section 8 Gherkin BDD Acceptance Suite
         run: cargo test --locked --test bdd_acceptance_spec
 

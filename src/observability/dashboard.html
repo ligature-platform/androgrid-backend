@@ -207,6 +207,10 @@
       image-rendering: pixelated;
     }
 
+    #pairingQrImg[hidden] {
+      display: none;
+    }
+
     .qr-caption {
       margin-top: 8px;
       font-size: 11px;
@@ -660,14 +664,15 @@
         <span>Device Pairing &amp; Zero-Config Onboarding [INV-001, INV-002]</span>
       </div>
       <div class="pairing-actions">
-        <span class="countdown-badge" id="pairCountdown">Expires in: 300s</span>
-        <button class="btn btn-primary" onclick="fetchNewPairingToken()">New Pairing Code</button>
+        <span class="countdown-badge" id="pairCountdown">No active code</span>
+        <button class="btn btn-primary" id="newPairingCode" onclick="fetchNewPairingToken()">New Pairing Code</button>
       </div>
     </div>
+    <p id="pairingFeedback" role="status" aria-live="polite" aria-atomic="true"></p>
     <div class="pairing-grid">
       <div style="display: flex; gap: 20px; flex-wrap: wrap;">
         <div class="qr-container">
-          <img id="pairingQrImg" alt="Device Pairing QR Code" />
+          <img id="pairingQrImg" alt="Device Pairing QR Code" hidden />
           <div class="qr-caption">Scan with AndroGrid App</div>
         </div>
         <div class="qr-container">
@@ -678,32 +683,29 @@
       <div class="pairing-details">
         <div class="pairing-property-row">
           <span class="pairing-property-label">Cluster Endpoint (gRPC TLS 1.3)</span>
-          <span class="pairing-property-value" id="valEndpoint">Resolving...</span>
+          <span class="pairing-property-value" id="valEndpoint">Unavailable</span>
         </div>
         <div class="pairing-property-row">
           <span class="pairing-property-label">Root CA SHA-256 Fingerprint</span>
-          <span class="pairing-property-value" id="valFingerprint">Resolving...</span>
+          <span class="pairing-property-value" id="valFingerprint">Unavailable</span>
         </div>
         <div class="pairing-property-row">
           <span class="pairing-property-label">Ephemeral Pairing Token</span>
-          <span class="pairing-property-value" id="valToken">Generating...</span>
+          <span class="pairing-property-value" id="valToken">Unavailable</span>
         </div>
         <div class="pairing-property-row">
           <span class="pairing-property-label">Confirmation Gate</span>
-          <span class="pairing-property-value" id="valConfirmedStatus">
-            <span style="background: rgba(234, 179, 8, 0.2); color: var(--accent-yellow); padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;">AWAITING CONFIRMATION</span>
-          </span>
+          <span class="pairing-property-value" id="valConfirmedStatus">NO ACTIVE SESSION</span>
         </div>
         <div id="operatorGateBox" style="margin-top: 10px; padding: 10px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); border-radius: 6px;">
           <div style="font-size: 12px; font-weight: 600; margin-bottom: 4px;">Operator Confirmation Gate [NFR-SEC-001]</div>
           <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px;">
-            Enter 6-digit Console PIN (or 64-char token) to authorize worker CSR signing:
+            Enter the 6-character console PIN or 64-character confirmation token to authorize worker CSR signing:
           </div>
           <div style="display: flex; gap: 8px; align-items: center;">
-            <input type="password" id="inputOperatorPin" placeholder="PIN / Token" maxlength="64" style="width: 140px; padding: 4px 8px; font-family: monospace; font-size: 13px; letter-spacing: 1px; border: 1px solid var(--border-color); background: rgba(0,0,0,0.3); color: var(--text-color); border-radius: 4px;" />
-            <button class="btn btn-secondary" style="padding: 4px 10px; font-size: 12px;" onclick="confirmCurrentPairing()">Authorize</button>
+            <input type="password" id="inputOperatorPin" placeholder="PIN / Token" maxlength="64" style="width: 140px; padding: 4px 8px; font-family: monospace; font-size: 13px; letter-spacing: 1px; border: 1px solid var(--border-color); background: rgba(0,0,0,0.3); color: var(--text-color); border-radius: 4px;" disabled />
+            <button class="btn btn-secondary" id="authorizePairing" style="padding: 4px 10px; font-size: 12px;" onclick="confirmCurrentPairing()" disabled>Authorize</button>
           </div>
-          <div id="pinFeedback" style="font-size: 11px; margin-top: 4px;"></div>
         </div>
         <div style="font-size: 12px; color: var(--text-muted); margin-top: 6px;">
           <strong>Pairing Instructions:</strong>
@@ -809,9 +811,10 @@
     let nodesMap = new Map();
     let tasksMap = new Map();
     let logEntriesCount = 0;
-    let pairingExpiresAtEpochS = 0;
+    const pairingRequestTimeoutMs = 10_000;
+    let pairingSession = null;
+    let pairingRequest = null;
     let pairingTimerInterval = null;
-    let currentPairingToken = '';
 
     function togglePairingSection() {
       const el = document.getElementById('pairingSection');
@@ -1063,107 +1066,186 @@
       }
     }
 
-    async function fetchPairingInfo(method = 'POST') {
-      try {
-        const resp = await fetch('/api/pair', {
-          method,
-          headers: { 'X-Requested-With': 'XMLHttpRequest' }
-        });
-        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        const data = await resp.json();
+    function pairingFeedback(message, color) {
+      const feedback = document.getElementById('pairingFeedback');
+      feedback.textContent = message;
+      feedback.style.color = color;
+    }
 
-        currentPairingToken = data.pairing_token || '';
-        document.getElementById('valEndpoint').innerText = data.cluster_endpoint || 'Unavailable';
-        document.getElementById('valFingerprint').innerText = data.ca_fingerprint || 'Unavailable';
-        document.getElementById('valToken').innerText = currentPairingToken || 'Unavailable';
+    function updatePairingControls() {
+      const busy = pairingRequest !== null;
+      const canAuthorize = !busy && pairingSession !== null && !pairingSession.confirmed;
+      document.getElementById('newPairingCode').disabled = busy;
+      document.getElementById('authorizePairing').disabled = !canAuthorize;
+      document.getElementById('inputOperatorPin').disabled = !canAuthorize;
+    }
 
-        if (data.qr_png_data_url) {
-          document.getElementById('pairingQrImg').src = data.qr_png_data_url;
-        }
+    function clearPairingSession(countdown) {
+      clearInterval(pairingTimerInterval);
+      pairingSession = null;
+      pairingTimerInterval = null;
+      for (const id of ['valEndpoint', 'valFingerprint', 'valToken']) {
+        document.getElementById(id).textContent = 'Unavailable';
+      }
+      const qr = document.getElementById('pairingQrImg');
+      qr.hidden = true;
+      qr.removeAttribute('src');
+      const status = document.getElementById('valConfirmedStatus');
+      status.textContent = 'NO ACTIVE SESSION';
+      status.style.color = '';
+      document.getElementById('inputOperatorPin').value = '';
+      const timer = document.getElementById('pairCountdown');
+      timer.textContent = countdown;
+      timer.style.color = '';
+      updatePairingControls();
+    }
 
-        if (data.apk_download_url) {
-          if (data.apk_download_url.startsWith('https://') || data.apk_download_url.startsWith('http://')) {
-            document.getElementById('btnApkDirectDownload').href = data.apk_download_url;
-          } else {
-            console.warn('Rejected invalid APK download URL schema');
-          }
-        }
+    function finishPairingRequest(request) {
+      if (pairingRequest !== request) return false;
+      clearTimeout(request.timeout);
+      pairingRequest = null;
+      updatePairingControls();
+      return true;
+    }
 
-        if (data.confirmed) {
-          document.getElementById('valConfirmedStatus').innerHTML =
-            '<span style="background: rgba(34, 197, 94, 0.2); color: var(--accent-green); padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;">CONFIRMED</span>';
+    // [REQ-OP-001, INV-002] Use the existing CSRF-protected POST routes. A timed-out
+    // response loses ownership before abort, so it cannot update a later session.
+    async function postPairing(path, { body, deadline, accept, failure }) {
+      const request = { controller: new AbortController(), timeout: null };
+      pairingRequest = request;
+      updatePairingControls();
+      const fail = status => {
+        if (!finishPairingRequest(request)) return;
+        request.controller.abort();
+        if (path === '/api/pair/confirm' && (status === 404 || status === 410)) {
+          clearPairingSession('Code expired');
+          pairingFeedback('This pairing code is no longer active. Select New Pairing Code.', 'var(--accent-red)');
+        } else if (pairingSession && Date.now() >= pairingSession.expiresAt) {
+          updatePairingCountdown();
         } else {
-          document.getElementById('valConfirmedStatus').innerHTML =
-            '<span style="background: rgba(234, 179, 8, 0.2); color: var(--accent-yellow); padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;">AWAITING CONFIRMATION</span>';
+          pairingFeedback(pairingFailureMessage(status, failure), 'var(--accent-red)');
         }
-
-        pairingExpiresAtEpochS = data.expires_at_epoch_s || 0;
-        updatePairingCountdown();
-
-        if (pairingTimerInterval) clearInterval(pairingTimerInterval);
-        pairingTimerInterval = setInterval(updatePairingCountdown, 1000);
-      } catch (err) {
-        console.warn('Pairing info unavailable:', err);
+      };
+      request.timeout = setTimeout(fail, Math.max(0, deadline - Date.now()));
+      try {
+        const headers = { 'X-Requested-With': 'XMLHttpRequest' };
+        if (body !== undefined) headers['Content-Type'] = 'application/json';
+        const response = await fetch(path, {
+          method: 'POST', headers, body, signal: request.controller.signal
+        });
+        if (pairingRequest !== request) return;
+        if (Date.now() >= deadline) return fail();
+        if (!response.ok) return fail(response.status);
+        const data = await response.json();
+        if (pairingRequest !== request) return;
+        if (Date.now() >= deadline || !accept(data)) return fail();
+        finishPairingRequest(request);
+      } catch {
+        fail();
       }
     }
 
-    async function fetchNewPairingToken() {
-      await fetchPairingInfo('POST');
+    function pairingFailureMessage(status, fallback) {
+      switch (status) {
+        case 401: return 'The console PIN or confirmation token was rejected. Check the backend console and try again.';
+        case 403: return 'The backend refused the pairing request. Reload the dashboard from the backend and try again.';
+        case 429: return 'The backend is limiting confirmation attempts. Wait before trying again. If this code is still rejected, select New Pairing Code.';
+        case 503: return 'Pairing is unavailable on the backend. Check that pairing is enabled.';
+        default: return fallback;
+      }
     }
 
-    async function confirmCurrentPairing() {
-      const pin = document.getElementById('inputOperatorPin').value.trim();
-      const feedback = document.getElementById('pinFeedback');
+    function renderPairingConfirmation() {
+      const status = document.getElementById('valConfirmedStatus');
+      status.textContent = pairingSession.confirmed ? 'CONFIRMED' : 'AWAITING CONFIRMATION';
+      status.style.color = pairingSession.confirmed ? 'var(--accent-green)' : 'var(--accent-yellow)';
+    }
 
-      if (!currentPairingToken) {
-        feedback.innerText = 'No active pairing session. Please generate a token first.';
-        feedback.style.color = 'var(--accent-red)';
+    function showPairingSession(data) {
+      const isHex = value => typeof value === 'string' && value.length === 64 && /^[0-9a-f]+$/i.test(value);
+      const expiresAt = data?.expires_at_epoch_s * 1000;
+      if (typeof data?.cluster_endpoint !== 'string' || !data.cluster_endpoint.trim() ||
+          !isHex(data.pairing_token) || !isHex(data.ca_fingerprint) ||
+          !Number.isSafeInteger(data.expires_at_epoch_s) || !Number.isSafeInteger(expiresAt) ||
+          typeof data.confirmed !== 'boolean' ||
+          typeof data.qr_png_data_url !== 'string' ||
+          !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(data.qr_png_data_url)) return false;
+
+      if (expiresAt <= Date.now()) {
+        pairingFeedback('The new pairing code is already expired. Check the clock on this device and the backend, then select New Pairing Code.', 'var(--accent-red)');
+        return true;
+      }
+
+      pairingSession = { token: data.pairing_token, expiresAt, confirmed: data.confirmed };
+      document.getElementById('valEndpoint').textContent = data.cluster_endpoint;
+      document.getElementById('valFingerprint').textContent = data.ca_fingerprint;
+      document.getElementById('valToken').textContent = pairingSession.token;
+      const qr = document.getElementById('pairingQrImg');
+      qr.src = data.qr_png_data_url;
+      qr.hidden = false;
+      if (typeof data.apk_download_url === 'string' && /^https?:\/\//.test(data.apk_download_url)) {
+        document.getElementById('btnApkDirectDownload').href = data.apk_download_url;
+      }
+      renderPairingConfirmation();
+      pairingFeedback(pairingSession.confirmed ? 'Pairing is authorized.' : 'Pairing code created. Enter the console PIN to authorize it.', '');
+      pairingTimerInterval = setInterval(updatePairingCountdown, 1000);
+      updatePairingCountdown();
+      return true;
+    }
+
+    function fetchNewPairingToken() {
+      if (pairingRequest) return;
+      clearPairingSession('No active code');
+      pairingFeedback('Creating a pairing code...', '');
+      return postPairing('/api/pair', {
+        deadline: Date.now() + pairingRequestTimeoutMs,
+        accept: showPairingSession,
+        failure: 'Could not create a pairing code. Check that the backend is running, then select New Pairing Code.'
+      });
+    }
+
+    // [NFR-SEC-001] Require a successful response for the current, unexpired token.
+    function confirmCurrentPairing() {
+      if (pairingRequest || !pairingSession || pairingSession.confirmed) return;
+      const session = pairingSession;
+      if (Date.now() >= session.expiresAt) return updatePairingCountdown();
+      const input = document.getElementById('inputOperatorPin');
+      const pin = input.value.trim();
+      if (pin.length !== 6 && pin.length !== 64) {
+        pairingFeedback('Enter a 6-character console PIN or a 64-character confirmation token.', 'var(--accent-red)');
         return;
       }
-      const token = currentPairingToken;
 
-      if (!pin || (pin.length !== 6 && pin.length !== 64)) {
-        feedback.innerText = 'Please enter a 6-digit PIN or 64-char token.';
-        feedback.style.color = 'var(--accent-red)';
-        return;
-      }
-
-      try {
-        const resp = await fetch('/api/pair/confirm', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest'
-          },
-          body: JSON.stringify({ token, pin })
-        });
-        const data = await resp.json();
-        if (resp.ok && data.success) {
-          feedback.innerText = 'Pairing authorized! Worker CSR signing unlocked.';
-          feedback.style.color = 'var(--accent-green)';
-          document.getElementById('valConfirmedStatus').innerHTML =
-            '<span style="background: rgba(34, 197, 94, 0.2); color: var(--accent-green); padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;">CONFIRMED</span>';
-        } else {
-          feedback.innerText = data.error || ('Confirmation rejected (HTTP ' + resp.status + ')');
-          feedback.style.color = 'var(--accent-red)';
+      input.value = '';
+      pairingFeedback('Authorizing the pairing code...', '');
+      return postPairing('/api/pair/confirm', {
+        body: JSON.stringify({ token: session.token, pin }),
+        deadline: Math.min(Date.now() + pairingRequestTimeoutMs, session.expiresAt),
+        failure: 'Could not authorize the pairing code. Check the backend and console PIN, then try again.',
+        accept: data => {
+          if (pairingSession !== session || data?.success !== true || data.confirmed !== true ||
+              data.token !== session.token) return false;
+          session.confirmed = true;
+          renderPairingConfirmation();
+          pairingFeedback('Pairing is authorized.', 'var(--accent-green)');
+          return true;
         }
-      } catch (err) {
-        feedback.innerText = 'Confirmation request failed: ' + err.message;
-        feedback.style.color = 'var(--accent-red)';
-      }
+      });
     }
 
     function updatePairingCountdown() {
-      const nowS = Math.floor(Date.now() / 1000);
-      const remaining = Math.max(0, pairingExpiresAtEpochS - nowS);
-      const el = document.getElementById('pairCountdown');
-      if (remaining > 0) {
-        el.innerText = `Expires in: ${remaining}s`;
-        el.style.color = remaining < 60 ? 'var(--accent-red)' : 'var(--accent-yellow)';
-      } else {
-        el.innerText = 'Token Expired (Click New)';
-        el.style.color = 'var(--accent-red)';
+      if (!pairingSession) return;
+      const remaining = Math.ceil((pairingSession.expiresAt - Date.now()) / 1000);
+      if (remaining <= 0) {
+        clearPairingSession('Code expired');
+        const request = pairingRequest;
+        if (request && finishPairingRequest(request)) request.controller.abort();
+        pairingFeedback('Pairing code expired. Select New Pairing Code.', 'var(--accent-red)');
+        return;
       }
+      const countdown = document.getElementById('pairCountdown');
+      countdown.textContent = `Expires in: ${remaining}s`;
+      countdown.style.color = remaining < 60 ? 'var(--accent-red)' : 'var(--accent-yellow)';
     }
 
     function connectSSE() {
@@ -1304,10 +1386,8 @@
     }
 
     // Initialize on page load
-    loadSnapshot().then(() => {
-      fetchPairingInfo();
-      connectSSE();
-    });
+    fetchNewPairingToken();
+    loadSnapshot().then(connectSSE);
   </script>
 </body>
 </html>
