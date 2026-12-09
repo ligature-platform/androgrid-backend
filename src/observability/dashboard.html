@@ -700,7 +700,7 @@
         <div id="operatorGateBox" style="margin-top: 10px; padding: 10px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); border-radius: 6px;">
           <div style="font-size: 12px; font-weight: 600; margin-bottom: 4px;">Operator Confirmation Gate [NFR-SEC-001]</div>
           <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px;">
-            Enter 6-digit Console PIN (or 64-char token) to authorize worker CSR signing:
+            Enter the 6-character console PIN or 64-character confirmation token to authorize worker CSR signing:
           </div>
           <div style="display: flex; gap: 8px; align-items: center;">
             <input type="password" id="inputOperatorPin" placeholder="PIN / Token" maxlength="64" style="width: 140px; padding: 4px 8px; font-family: monospace; font-size: 13px; letter-spacing: 1px; border: 1px solid var(--border-color); background: rgba(0,0,0,0.3); color: var(--text-color); border-radius: 4px;" disabled />
@@ -1114,13 +1114,16 @@
       const request = { controller: new AbortController(), timeout: null };
       pairingRequest = request;
       updatePairingControls();
-      const fail = () => {
+      const fail = status => {
         if (!finishPairingRequest(request)) return;
         request.controller.abort();
-        if (pairingSession && Date.now() >= pairingSession.expiresAt) {
+        if (path === '/api/pair/confirm' && (status === 404 || status === 410)) {
+          clearPairingSession('Code expired');
+          pairingFeedback('This pairing code is no longer active. Select New Pairing Code.', 'var(--accent-red)');
+        } else if (pairingSession && Date.now() >= pairingSession.expiresAt) {
           updatePairingCountdown();
         } else {
-          pairingFeedback(failure, 'var(--accent-red)');
+          pairingFeedback(pairingFailureMessage(status, failure), 'var(--accent-red)');
         }
       };
       request.timeout = setTimeout(fail, Math.max(0, deadline - Date.now()));
@@ -1131,13 +1134,24 @@
           method: 'POST', headers, body, signal: request.controller.signal
         });
         if (pairingRequest !== request) return;
-        if (!response.ok) return fail();
+        if (Date.now() >= deadline) return fail();
+        if (!response.ok) return fail(response.status);
         const data = await response.json();
         if (pairingRequest !== request) return;
         if (Date.now() >= deadline || !accept(data)) return fail();
         finishPairingRequest(request);
       } catch {
         fail();
+      }
+    }
+
+    function pairingFailureMessage(status, fallback) {
+      switch (status) {
+        case 401: return 'The console PIN or confirmation token was rejected. Check the backend console and try again.';
+        case 403: return 'The backend refused the pairing request. Reload the dashboard from the backend and try again.';
+        case 429: return 'The backend is limiting confirmation attempts. Wait before trying again.';
+        case 503: return 'Pairing is unavailable on the backend. Check that pairing is enabled.';
+        default: return fallback;
       }
     }
 
@@ -1153,9 +1167,14 @@
       if (typeof data?.cluster_endpoint !== 'string' || !data.cluster_endpoint.trim() ||
           !isHex(data.pairing_token) || !isHex(data.ca_fingerprint) ||
           !Number.isSafeInteger(data.expires_at_epoch_s) || !Number.isSafeInteger(expiresAt) ||
-          expiresAt <= Date.now() || typeof data.confirmed !== 'boolean' ||
+          typeof data.confirmed !== 'boolean' ||
           typeof data.qr_png_data_url !== 'string' ||
           !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(data.qr_png_data_url)) return false;
+
+      if (expiresAt <= Date.now()) {
+        pairingFeedback('The new pairing code is already expired. Check the clock on this device and the backend, then select New Pairing Code.', 'var(--accent-red)');
+        return true;
+      }
 
       pairingSession = { token: data.pairing_token, expiresAt, confirmed: data.confirmed };
       document.getElementById('valEndpoint').textContent = data.cluster_endpoint;
@@ -1192,8 +1211,8 @@
       if (Date.now() >= session.expiresAt) return updatePairingCountdown();
       const input = document.getElementById('inputOperatorPin');
       const pin = input.value.trim();
-      if (!/^[0-9]{6}$|^[0-9a-f]{64}$/i.test(pin)) {
-        pairingFeedback('Enter a 6-digit console PIN or a 64-character hexadecimal token.', 'var(--accent-red)');
+      if (pin.length !== 6 && pin.length !== 64) {
+        pairingFeedback('Enter a 6-character console PIN or a 64-character confirmation token.', 'var(--accent-red)');
         return;
       }
 
@@ -1367,10 +1386,8 @@
     }
 
     // Initialize on page load
-    loadSnapshot().then(() => {
-      fetchNewPairingToken();
-      connectSSE();
-    });
+    fetchNewPairingToken();
+    loadSnapshot().then(connectSSE);
   </script>
 </body>
 </html>
