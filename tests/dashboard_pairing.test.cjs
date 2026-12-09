@@ -382,7 +382,8 @@ test('documented HTTP failures use fixed guidance and only dead confirmations cl
 
   for (const [status, guidance] of [
     [401, /PIN or confirmation token was rejected/], [403, /refused.*Reload/],
-    [429, /limiting confirmation attempts.*Wait/], [503, /pairing is enabled/],
+    [429, /limiting confirmation attempts.*Wait.*If this code is still rejected, select New Pairing Code/],
+    [503, /pairing is enabled/],
     [404, /no longer active.*New Pairing Code/], [410, /no longer active.*New Pairing Code/]
   ]) {
     respond(ui, ui.session());

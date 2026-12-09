@@ -1149,7 +1149,7 @@
       switch (status) {
         case 401: return 'The console PIN or confirmation token was rejected. Check the backend console and try again.';
         case 403: return 'The backend refused the pairing request. Reload the dashboard from the backend and try again.';
-        case 429: return 'The backend is limiting confirmation attempts. Wait before trying again.';
+        case 429: return 'The backend is limiting confirmation attempts. Wait before trying again. If this code is still rejected, select New Pairing Code.';
         case 503: return 'Pairing is unavailable on the backend. Check that pairing is enabled.';
         default: return fallback;
       }
